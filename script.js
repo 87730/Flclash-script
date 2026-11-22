@@ -681,6 +681,10 @@ function adaptForClient(out) {
     delete out.tun;
     delete out['clash-for-android'];
     if (!OPTIONS.allowRemoteController) {
+      // 远程关即无控制器：与清理模式一致，订阅自带的公网控制器不保留（安全底线不因保底模式豁免）
+      delete out.secret;
+      delete out['external-controller'];
+      delete out['external-controller-tls'];
       delete out['external-ui'];
       delete out['external-ui-url'];
     } else {
