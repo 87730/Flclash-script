@@ -489,13 +489,14 @@ function applyHostsToProxies(proxies, hosts) {
 
 // 订阅 DNS 继承（字段级合并，仅限清单内字段）：
 // nameserver-policy、proxy-server-nameserver-policy、fake-ip-filter、hosts
-function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal, airportLocalDns) {
+function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
   const srcProxyServer = toStringList(src['proxy-server-nameserver']);
 
   // 继承机场的私有解析器：只收「非公共、非本地失效」的条目，剥掉策略后缀
-  const inheritedPrivate = airportLocalDns
-    ? []
-    : srcProxyServer.map(stripDnsSuffix).filter((d) => d && !isCommonDns(d));
+  // 不按机场本地 DNS 方案整表清空（dns.listen 写本地监听是常态）：逐条剔除失效本地端点即可
+  const inheritedPrivate = srcProxyServer
+    .map(stripDnsSuffix)
+    .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d));
   const privateDns = [
     ...new Set(
       [...toStringList(src.nameserver), ...inheritedPrivate]
@@ -570,7 +571,6 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
     src,
     nodeServers,
     isDeadLocal,
-    airportLocalDns,
   );
 
   const dns = {
@@ -662,11 +662,15 @@ function buildRules() {
 
 // 开放远程控制却没设密码时把公网控制器收敛到回环（安全底线，两种模式都执行）
 function convergeController(out) {
-  const controller = out['external-controller'];
-  if (out.secret || typeof controller !== 'string' || controller.length === 0) return;
-  if (/^(?:127\.0\.0\.1|localhost|\[::1\]):/i.test(controller)) return;
-  const port = (controller.match(/:(\d+)$/) || [])[1] || '9090';
-  out['external-controller'] = `127.0.0.1:${port}`;
+  if (out.secret) return;
+  // 无密码时公网控制器（含 TLS）一律收敛回环，端口保留
+  for (const key of ['external-controller', 'external-controller-tls']) {
+    const controller = out[key];
+    if (typeof controller !== 'string' || controller.length === 0) continue;
+    if (/^(?:127\.0\.0\.1|localhost|\[::1\]):/i.test(controller)) continue;
+    const port = (controller.match(/:(\d+)$/) || [])[1] || '9090';
+    out[key] = `127.0.0.1:${port}`;
+  }
 }
 
 // 删除与客户端职责重叠的键，避免同一键在订阅与客户端设置两处双写冲突
