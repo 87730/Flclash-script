@@ -1,177 +1,335 @@
-/**
- * Mihomo & FlClash 极简配置覆写脚本
- * https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
- */
+// Mihomo & FlClash 极简配置覆写脚本
+// https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
 
-// ================================================================
-//  可调开关（改这里就够了）
-// ================================================================
-// 内核兼容：产出的配置同时适用于 mihomo 与 Concord（FlClash 的新内核）。
-// 按 Concord 官方 docs/compatibility.md：App 内嵌时 external-controller / secret 被忽略并告警，
-// external-ui 永不打开，bind-address 不受支持；path-in-bundle 据 MyClash 实测会让整份配置被拒绝。
-// 本脚本不写 path-in-bundle，其余四个默认都会剔除，所以两种内核下都是干净配置。
+const OPTIONS = {
+  // true：删与客户端重叠的键，控制权交还 GUI；false：保留订阅原值
+  cleanup: true,
 
-// 深度配置清洗安全控制开关
-// true: 启用纯净化清洗（剔除局域网绑定穿透、多余分离端口、冲突网卡与底层探测，完全归还控制权给客户端 GUI）
-// false: 保持原始机场下发参数（100% 原始放行，无损还原基线）
-const ENABLE_CONFIG_CLEANUP = true;
+  // false：删订阅的控制器/密钥/面板；true：保留并补 zashboard（务必设密码）
+  allowRemoteController: false,
 
-// 远程控制面板开关
-// false: 把控制权整个交还客户端——订阅里的 secret / external-controller / external-ui 全部删除（默认）
-// true: 完整保留 secret、监听地址，并在缺失时补上 zashboard 面板，适合自己远程管理（请务必设密码）
-const ALLOW_REMOTE_CONTROLLER = false;
+  // 订阅未声明 ipv6 时的默认值
+  defaultIpv6: false,
 
-// 未在配置中声明 ipv6 时的默认值（无 IPv6 的网络下开启会多一轮 AAAA 等待）
-const DEFAULT_IPV6 = false;
+  // REALITY 节点补 support-x25519mlkem768（新版 Xray 服务端需要，默认关）
+  realityMlKem768: false,
+};
 
-// 额外 hosts 修正：默认值可整段删除或按需增删
+// 额外 hosts（可整段清空）
 const EXTRA_HOSTS = {
-  // 修复 Google Play 能打开但下载卡住（.cn 域名映射到 .com）
   'services.googleapis.cn': 'services.googleapis.com',
-  // 屏蔽 B 站等 PCDN 上传（不需要可删掉这四条）
   '+.mcdn.bilivideo.com': ['0.0.0.0'],
   '+.mcdn.bilivideo.cn': ['0.0.0.0'],
   '+.edge.mountaintoys.cn': ['0.0.0.0'],
   '+.h2.smtcdns.net': ['0.0.0.0'],
 };
 
-// 判定"机场信息节点"用的三组特征：强信息词 > 节点线索（地区/协议/倍率）> 弱信息词，
-// 目的是「宁可漏杀，不可误杀」——一条正常节点被吞掉比多留一条广告节点更难受
+// 自定义规则（按顺序排在全部内置规则之前，可留空）
+const CUSTOM_RULES = [];
+
+// 策略组名
+const GROUP_NAME = '节点选择';
+
+// 引导 DNS（纯 IP）
+const BOOTSTRAP_DNS = ['223.5.5.5', '119.29.29.29'];
+// 节点域名解析兜底
+const PROXY_SERVER_DNS = ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'];
+// 直连域名解析
+const DIRECT_DNS = ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'];
+// 国内域名默认解析（强制直连出口）
+const CN_DNS = DIRECT_DNS.map((dns) => `${dns}#DIRECT`);
+// 国外域名默认解析（经策略组出口）
+const FOREIGN_DNS = [`https://8.8.8.8/dns-query#${GROUP_NAME}`, `https://1.1.1.1/dns-query#${GROUP_NAME}`];
+
+// 规则集（mrs 仅支持 domain/ipcidr behavior）
+const RULE_SET_BASE = 'https://fastly.jsdelivr.net/gh/appshubcc/bett-rules@meta/geo';
+const ruleSetDomain = { type: 'http', format: 'mrs', behavior: 'domain', interval: 86400 };
+const ruleSetIpcidr = { type: 'http', format: 'mrs', behavior: 'ipcidr', interval: 86400 };
+const RULE_PROVIDERS = {
+  private: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/private.mrs`, path: './ruleset/private.mrs' },
+  fakeip_filter: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/fakeip-filter.mrs`, path: './ruleset/fakeip-filter.mrs' },
+  private_ip: { ...ruleSetIpcidr, url: `${RULE_SET_BASE}/geoip/private.mrs`, path: './ruleset/private_ip.mrs' },
+  apple_cn: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/apple@cn.mrs`, path: './ruleset/apple@cn.mrs' },
+  microsoft_cn: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/microsoft@cn.mrs`, path: './ruleset/microsoft@cn.mrs' },
+  steam_cn: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/steam@cn.mrs`, path: './ruleset/steam@cn.mrs' },
+  ads: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/category-ads-all.mrs`, path: './ruleset/category-ads-all.mrs' },
+  cn: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/cn.mrs`, path: './ruleset/cn.mrs' },
+  cn_ip: { ...ruleSetIpcidr, url: `${RULE_SET_BASE}/geoip/cn.mrs`, path: './ruleset/cn_ip.mrs' },
+};
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+// 字符串或数组统一成非空字符串数组
+function toStringList(value) {
+  const list = Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+  return list.filter((item) => typeof item === 'string').map((item) => item.trim()).filter(Boolean);
+}
+
+function isIpAddress(value) {
+  return (
+    typeof value === 'string' &&
+    (/^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(value) ||
+      value.includes(':'))
+  );
+}
+
+// 域名模式匹配：精确 / +.suffix（含自身）/ .suffix（仅子域）/ *（单级）
+function matchDomainPattern(pattern, domains) {
+  const pat = String(pattern).toLowerCase();
+  const list = (typeof domains === 'string' ? [domains] : [...domains]).map((d) => String(d).toLowerCase());
+
+  if (pat.includes('*')) {
+    const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+');
+    const regex = new RegExp(`^${escaped}$`, 'i');
+    return list.some((d) => regex.test(d));
+  }
+  if (pat.startsWith('+.')) {
+    const suffix = pat.slice(2);
+    return list.some((d) => d === suffix || d.endsWith(`.${suffix}`));
+  }
+  if (pat.startsWith('.')) {
+    const suffix = pat.slice(1);
+    return list.some((d) => d.endsWith(`.${suffix}`));
+  }
+  return list.some((d) => d === pat);
+}
+
+// 提取 DNS 地址的主机名；IP/system/dhcp/rcode 返回 null
+function extractDnsHost(dns) {
+  let raw = String(dns ?? '').trim().split('#', 1)[0].trim();
+  if (!raw || /^(?:system|dhcp|rcode)(?::|$)/i.test(raw)) return null;
+  raw = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  raw = raw.split(/[/?]/, 1)[0].trim();
+  if (!raw) return null;
+
+  let host;
+  if (raw.startsWith('[')) {
+    const closing = raw.indexOf(']');
+    if (closing === -1) return null;
+    host = raw.slice(1, closing);
+  } else {
+    host = /^[^:]+:\d+$/.test(raw) ? raw.replace(/:\d+$/, '') : raw;
+  }
+  host = host.trim().toLowerCase().replace(/\.$/, '');
+  return host && !isIpAddress(host) ? host : null;
+}
+
+// 是否本地/任意地址端点（机场私有 DNS 方案的特征）
+function isLocalDnsEndpoint(value) {
+  if (typeof value !== 'string') return false;
+  let v = value.trim().toLowerCase().split('#', 1)[0].trim();
+  v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?]/, 1)[0].trim();
+  if (v === '') return false;
+  if (v.includes('127.0.0.1') || v.includes('localhost') || v.includes('[::1]')) return true;
+  return /^(?::\d+|0\.0\.0\.0(?::\d+)?|\[::\](?::\d+)?|::(?::\d+)?)$/.test(v);
+}
+
+// 剥 DNS 地址的 #后缀，只取首个策略 token（#DIRECT&ecs=… 的参数不是策略名）
+function stripDnsSuffix(dns) {
+  const str = String(dns);
+  const hashIndex = str.indexOf('#');
+  if (hashIndex === -1) return str;
+  const prefix = str.slice(0, hashIndex).trim();
+  const policy = str.slice(hashIndex + 1).trim().split('&')[0];
+  if (/^(direct|直连)$/i.test(policy)) return `${prefix}#DIRECT`;
+  if (policy === GROUP_NAME) return `${prefix}#${GROUP_NAME}`;
+  return prefix;
+}
+
+// 信息节点判定：硬信息词 > 地区相 > 强信息词 > 节点线索 > 弱信息词，宁可漏杀不可误杀
 const NODE_HINT =
   /香港|台湾|台北|日本|新加坡|美国|韩国|英国|德国|法国|加拿大|澳大利亚|印度|俄罗斯|土耳其|越南|泰国|马来|菲律宾|印尼|荷兰|瑞典|瑞士|意大利|西班牙|波兰|乌克兰|迪拜|阿联酋|以色列|巴西|南非|阿根廷|澳门|\b(?:HK|TW|JP|SG|US|KR|UK|DE|FR|CA|AU|IN|RU|TR|VN|TH|MY|PH|ID|AR|NL|SE|CH|IT|ES|PL|UA|AE|IL|BR|ZA|CN2|GIA|BGP|IEPL|IPLC|H2|VLESS|VMess|Trojan|SS|SSR|TUIC|AnyTLS|Reality|gRPC|WS|TLS|Hysteria2?)\b|\d+(?:\.\d+)?\s*[xX倍]/i;
 
-// 强信息特征：即使名字里带地区词（如「HK Expire 2026-12-01」）也应判定为信息节点
+// 硬信息词：订阅状态通知，带地区相也判信息节点
+const INFO_HARD =
+  /剩余流量|套餐到期|距离下次|下次重置|到期时间|已用流量|\b(?:expire|expired|traffic|used|total)\b/i;
+
+// 强信息词：无地区相时命中即判信息节点
 const INFO_STRONG =
-  /剩余流量|套餐到期|距离下次|下次重置|到期时间|已用流量|官网|网址导航|导航网址|\b(?:channel|panel|expire|expired|traffic|used|total)\b/i;
+  /官网|网址导航|导航网址|\b(?:channel|panel)\b/i;
 
-// provider 节点在内核下载后才可见，无法在这里执行完整的 JS 四层判定；
-// 至少用强信息特征排除常见的套餐/官网节点，避免把带地区词的正常节点误删。
-// 用 scoped (?i:...) 而非前缀 (?i)：Go RE2、.NET regexp2、Rust regex 均支持，
-// 且只让本段大小写不敏感，不会外溢到用户原有的 exclude-filter 片段。
-const PROVIDER_INFO_EXCLUDE_FILTER = `(?i:${INFO_STRONG.source})`;
-
-// 弱信息特征：仅在名字没有任何地区/协议/倍率线索时才参与判定，避免误杀（如「香港 hk.example.net」）
+// 弱信息词：无节点线索时才参与判定
 const INFO_WEAK =
   /群组|返利|循环|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|地址|频道|电报|无法|说明|使用|提示|访问|支持|教程|关注|更新|作者|加入|超时|收藏|优惠|福利|邀请|好友|失联|选择|剩余|公益|发布|DIZTNA|通路|登录|禁止|定时|渠道|牢记|永久|余额|阁下|本站|刷新|导航|建议|重置|以下|过滤|免费|试用|应急|⚠️|t\.me\/\+|\bexpire\b|\bhttps?:\/\/|\bwww\.|\btraffic\b/iu;
 
-// 裸域名样式的信息节点（如「官网 example.com」）
+// 裸域名样式（如「官网 example.com」）
 const DOMAIN_LIKE =
   /(?:[a-z0-9-]+\.)+(?:com|net|cn|io|cc|me|xyz|top|vip|club|site|link)(?:\/|$|[\s|])/i;
+// 裸域名须同时带中文才算（防误杀 hk1.airport.com 类正常节点）
+const HAS_CJK = /[\u4e00-\u9fff]/;
 
-// 零宽/不可见字符：机场常在节点名里逐字插入这类字符（如「剩\u200B余流量」），
-// 显示上看不出差别，但会让关键词正则整条失配，信息节点因此漏杀、地区识别因此失效。
-// 刻意保留 U+200C/U+200D（ZWNJ/ZWJ）与 U+FE00–U+FE0F（变体选择符）：它们参与 emoji 连字，删掉会改字形。
-const INVISIBLE_CHARS = /[\u00AD\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u115F\u1160\u3164\uFFA0]/g;
+// 不可见字符会让关键词正则失配，名称匹配前一律剥掉（只影响判定，不改原名）
+const INVISIBLE_CHARS = /[\u00AD\u180E\u200B-\u200D\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u115F\u1160\u3164\uFFA0]/g;
 
-// 仅用于匹配的规范化名称，不修改节点显示名
-function matchableName(name) {
+function toMatchableName(name) {
   return typeof name === 'string' ? name.replace(INVISIBLE_CHARS, '') : '';
 }
 
+// 地区相：国旗或地区名/代码命中即视为真节点，优先于信息词过滤保留
+const REGION_HINT =
+  /[\u{1F1E6}-\u{1F1FF}]|香港|澳门|台湾|台北|高雄|日本|东京|大阪|新加坡|狮城|韩国|首尔|美国|纽约|洛杉矶|旧金山|西雅图|芝加哥|英国|伦敦|德国|法兰克福|法国|巴黎|加拿大|多伦多|温哥华|澳大利亚|悉尼|墨尔本|荷兰|阿姆斯特丹|印度|孟买|俄罗斯|土耳其|越南|泰国|曼谷|马来|菲律宾|印尼|瑞典|瑞士|意大利|西班牙|波兰|乌克兰|迪拜|阿联酋|以色列|巴西|南非|阿根廷|新西兰|墨西哥|智利|冰岛|挪威|丹麦|芬兰|奥地利|比利时|爱尔兰|葡萄牙|希腊|捷克|匈牙利|\b(?:HK|HKG|MO|MAC|TW|TWN|JP|JPN|SG|SGP|KR|KOR|US|USA|UK|GB|GBR|DE|DEU|FR|FRA|CA|CAN|AU|AUS|NL|NLD|IN|IND|RU|RUS|TR|TUR|VN|VNM|TH|THA|MY|MYS|PH|PHL|ID|IDN|SE|SWE|CH|CHE|IT|ITA|ES|ESP|PL|POL|UA|UKR|AE|ARE|IL|ISR|BR|BRA|ZA|ZAF|AR|ARG|NZ|NZL|MX|MEX)\b/iu;
+
 function isInfoNode(name) {
-  const probe = matchableName(name);
+  const probe = toMatchableName(name);
   if (probe.trim() === '') return false;
+  if (INFO_HARD.test(probe)) return true;
+  if (REGION_HINT.test(probe)) return false;
   if (INFO_STRONG.test(probe)) return true;
   if (NODE_HINT.test(probe)) return false;
-  return INFO_WEAK.test(probe) || DOMAIN_LIKE.test(probe);
+  return INFO_WEAK.test(probe) || (DOMAIN_LIKE.test(probe) && HAS_CJK.test(probe));
 }
 
-// mihomo 内置出站名。节点一旦与之同名，内核会以
-// "proxy DIRECT is the duplicate name" 拒绝整份配置（config.go:909），必须改名
-const RESERVED_PROXY_NAMES = new Set([
-  'DIRECT',
-  'REJECT',
-  'REJECT-DROP',
-  'COMPATIBLE',
-  'PASS',
-  'PASS-RULE',
-  'GLOBAL',
-]);
+// provider 节点脚本侧不可见，用硬+强信息词生成 exclude-filter；(?i:...) 只作用本段
+const PROVIDER_INFO_EXCLUDE_FILTER = `(?i:${INFO_HARD.source}|${INFO_STRONG.source})`;
 
-// 手动策略组名。节点与组同名会让内核报 "proxy group X: the duplicate name"（config.go:961）
-const NODE_GROUP_NAME = '节点选择';
+// 内置出站名：节点同名会让内核 duplicate name 拒收整份配置
+const RESERVED_NAMES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE', 'GLOBAL']);
 
-// 屏蔽国外 QUIC（UDP 443 -> REJECT）。
-// 国内域名由前置 cn 规则直连，国内 IP 由紧随其前的 cn_ip 规则直连；
-// 这里只需拦截剩余 UDP 443。cn_ip 的 no-resolve 不会为了匹配该规则主动解析域名，
-// 但若之前已经取得真实 IP，仍可使用该结果匹配。
-const blockForeignQuic = ['AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'];
+// provider 一条坏全盘坏（非对象条目会被展开成字符键让内核拒收），先筛：
+// type 仅 http/file/inline，http 须有 url，inline 须有 payload，file 须有 path
+function sanitizeProviders(raw) {
+  if (!isPlainObject(raw)) return {};
+  const hasText = (v) => typeof v === 'string' && v.trim() !== '';
+  const result = {};
 
-const ruleProviderCommonDomain = {
-  type: 'http',
-  format: 'mrs',
-  interval: 86400,
-  behavior: 'domain',
-};
+  for (const [name, provider] of Object.entries(raw)) {
+    if (!isPlainObject(provider)) continue;
+    const type = String(provider.type ?? '').trim().toLowerCase();
 
-const ruleProviderCommonIpcidr = {
-  type: 'http',
-  format: 'mrs',
-  interval: 86400,
-  behavior: 'ipcidr',
-};
+    if (type === 'http') {
+      if (!hasText(provider.url)) continue;
+      result[name] = { ...provider, type };
+    } else if (type === 'file') {
+      if (!hasText(provider.path)) continue;
+      result[name] = { ...provider, type };
+    } else if (type === 'inline') {
+      if (!Array.isArray(provider.payload)) continue;
+      // payload 里的非对象条目一并筛掉
+      const payload = provider.payload.filter(isPlainObject);
+      if (payload.length === 0) continue;
+      result[name] = { ...provider, type, payload };
+    }
+    // 其余 type 一律丢弃
+  }
+  return result;
+}
 
-const RS_BASE = 'https://fastly.jsdelivr.net/gh/appshubcc/bett-rules@meta/geo';
+// 补 exclude-filter 并移除健康检查；输出单段正则（段内 | 交替），原有片段逐段包组
+function finalizeProviders(providers) {
+  const result = {};
+  for (const [name, provider] of Object.entries(providers)) {
+    const { 'health-check': _dropped, ...rest } = provider;
+    const existing = typeof rest['exclude-filter'] === 'string' ? rest['exclude-filter'].trim() : '';
+    if (!existing.includes(PROVIDER_INFO_EXCLUDE_FILTER)) {
+      const segments = existing ? existing.split('`').map((s) => s.trim()).filter(Boolean) : [];
+      rest['exclude-filter'] = [...segments.map((s) => `(?:${s})`), PROVIDER_INFO_EXCLUDE_FILTER].join('|');
+    }
+    result[name] = rest;
+  }
+  return result;
+}
 
-const ruleProviders = {
-  private: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/private.mrs`,
-    path: './ruleset/private.mrs',
-  },
-  fakeip_filter: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/fakeip-filter.mrs`,
-    path: './ruleset/fakeip-filter.mrs',
-  },
-  private_ip: {
-    ...ruleProviderCommonIpcidr,
-    url: `${RS_BASE}/geoip/private.mrs`,
-    path: './ruleset/private_ip.mrs',
-  },
-  apple_cn: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/apple@cn.mrs`,
-    path: './ruleset/apple@cn.mrs',
-  },
-  microsoft_cn: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/microsoft@cn.mrs`,
-    path: './ruleset/microsoft@cn.mrs',
-  },
-  steam_cn: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/steam@cn.mrs`,
-    path: './ruleset/steam@cn.mrs',
-  },
-  ads: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/category-ads-all.mrs`,
-    path: './ruleset/category-ads-all.mrs',
-  },
-  cn: {
-    ...ruleProviderCommonDomain,
-    url: `${RS_BASE}/geosite/cn.mrs`,
-    path: './ruleset/cn.mrs',
-  },
-  cn_ip: {
-    ...ruleProviderCommonIpcidr,
-    url: `${RS_BASE}/geoip/cn.mrs`,
-    path: './ruleset/cn_ip.mrs',
-  },
-};
+// 顺序：过滤 → 改名 → 修 dialer-proxy → 补指纹
+function processProxies(rawProxies) {
+  const stats = { dropped: 0, renamed: 0, dialerFixed: 0 };
 
-const selectBaseOption = {
-  type: 'select',
-  url: 'https://www.gstatic.com/generate_204',
-  'expected-status': 204,
-};
+  // 过滤：非对象、无名、内置类型、信息节点
+  const kept = [];
+  for (const proxy of rawProxies) {
+    if (!isPlainObject(proxy)) { stats.dropped++; continue; }
+    const type = String(proxy.type ?? '').toLowerCase();
+    if (type === 'direct' || type === 'reject' || type === 'rematch') { stats.dropped++; continue; }
+    if (typeof proxy.name !== 'string' || proxy.name.trim() === '') { stats.dropped++; continue; }
+    // 与组名/内置名同名的节点交给改名处理，不走信息过滤（否则会被静默丢弃）
+    if (proxy.name !== GROUP_NAME && !RESERVED_NAMES.has(proxy.name) && isInfoNode(proxy.name)) { stats.dropped++; continue; }
+    kept.push({ ...proxy });
+  }
 
-// 识别常见公共解析器；域名边界同时允许点号与连字符，避免漏掉 cloudflare-dns.com 等官方端点。
-const commonDnsRegex =
+  // 改名：与内置名/组名同名必改；重名加序号。renameMap 只记首个映射
+  const allNames = new Set(kept.map((p) => p.name));
+  const forbidden = new Set([GROUP_NAME, ...RESERVED_NAMES]);
+  const assigned = new Set();
+  const renameMap = new Map();
+  const freeName = (base) => {
+    let n = 2;
+    while (allNames.has(`${base} ${n}`) || assigned.has(`${base} ${n}`) || forbidden.has(`${base} ${n}`)) n++;
+    return `${base} ${n}`;
+  };
+  for (const proxy of kept) {
+    if (forbidden.has(proxy.name) || assigned.has(proxy.name)) {
+      const fresh = freeName(proxy.name);
+      if (!renameMap.has(proxy.name)) renameMap.set(proxy.name, fresh);
+      proxy.name = fresh;
+      stats.renamed++;
+    }
+    assigned.add(proxy.name);
+  }
+
+  // 修 dialer-proxy：悬空引用会让内核拒收；能跟随改名的跟随，其余摘除，指向内置出站不动
+  const finalNames = new Set(kept.map((p) => p.name));
+  for (const proxy of kept) {
+    const target = proxy['dialer-proxy'];
+    if (typeof target !== 'string' || target === '') continue;
+    // 策略组名同样是合法的 dialer 目标（内核接受），不摘
+    if (finalNames.has(target) || RESERVED_NAMES.has(target) || target === GROUP_NAME) continue;
+    if (renameMap.has(target)) proxy['dialer-proxy'] = renameMap.get(target);
+    else delete proxy['dialer-proxy'];
+    stats.dialerFixed++;
+  }
+
+  // 破环：成环会让内核拒收，摘掉环入口的 dialer-proxy
+  const byName = new Map(kept.map((p) => [p.name, p]));
+  const dialerOf = new Map();
+  for (const proxy of kept) {
+    const target = proxy['dialer-proxy'];
+    if (typeof target === 'string' && target !== '' && byName.has(target)) dialerOf.set(proxy.name, target);
+  }
+  const state = new Map(); // 1=在当前路径上 2=已确认无环
+  for (const start of dialerOf.keys()) {
+    if (state.has(start)) continue;
+    const path = [];
+    let cursor = start;
+    while (dialerOf.has(cursor) && !state.has(cursor)) {
+      state.set(cursor, 1);
+      path.push(cursor);
+      cursor = dialerOf.get(cursor);
+    }
+    if (state.get(cursor) === 1) {
+      dialerOf.delete(cursor);
+      delete byName.get(cursor)['dialer-proxy'];
+      stats.dialerFixed++;
+    }
+    for (const name of path) state.set(name, 2);
+  }
+
+  // 收尾：清 null 字段；补指纹（仅 VMess/VLESS/Trojan/AnyTLS，已有不覆盖；
+  // REALITY 缺指纹拨号必失败，必须补）
+  const FINGERPRINT_TYPES = new Set(['trojan', 'vless', 'vmess', 'anytls']);
+  for (const proxy of kept) {
+    for (const key of Object.keys(proxy)) {
+      if (proxy[key] === null || proxy[key] === undefined) delete proxy[key];
+    }
+    const type = String(proxy.type ?? '').toLowerCase();
+    if (!FINGERPRINT_TYPES.has(type) || proxy['client-fingerprint']) continue;
+    // trojan/anytls 默认即 TLS；其余看 tls 标志或 reality-opts
+    if (type === 'trojan' || type === 'anytls' || proxy.tls || proxy['reality-opts']) {
+      proxy['client-fingerprint'] = 'chrome';
+    }
+    // 可选：REALITY 补 ML-KEM
+    if (OPTIONS.realityMlKem768 && isPlainObject(proxy['reality-opts']) && proxy['reality-opts']['support-x25519mlkem768'] === undefined) {
+      proxy['reality-opts'] = { ...proxy['reality-opts'], 'support-x25519mlkem768': true };
+    }
+  }
+
+  return { proxies: kept, stats };
+}
+
+// 公共解析器不算机场私有 DNS，不继承
+const COMMON_DNS_REGEX =
   /(?:^|[.-])(?:d(?:ns|oh|ot)\.pub|one\.one\.one\.one|(?:alidns|tencent|dnspod|baidu|onedns|360|cloudflare|google|quad9|opendns|nextdns|adguard|smartdns))(?:[.-]|$)/i;
-
-const commonDnsIps = new Set([
+const COMMON_DNS_IPS = new Set([
   '223.5.5.5', '223.6.6.6', '119.29.29.29', '1.12.12.12', '120.53.53.53',
   '114.114.114.114', '180.76.76.76', '1.2.4.8', '116.116.116.116',
   '101.226.4.6', '123.125.81.6', '180.184.1.1', '180.184.2.2',
@@ -182,74 +340,58 @@ const commonDnsIps = new Set([
   '2620:fe::fe', '2620:fe::9', '2620:119:35::35', '2620:119:53::53',
 ]);
 
-const chinaBootstrapDNS = ['223.5.5.5', '119.29.29.29'];
-// 节点域名解析兜底：加密 DoH，避免明文 UDP 被污染/篡改导致节点解析失败
-const chinaProxyServerDNS = [
-  'https://223.5.5.5/dns-query',
-  'https://1.12.12.12/dns-query',
-];
-// DIRECT 直连域名解析同样使用加密 DoH（内网私有域名仍走 system，属于合理例外）
-const chinaDirectDNS = [
-  'https://223.5.5.5/dns-query',
-  'https://1.12.12.12/dns-query',
-];
-const chinaDNS = [
-  'https://223.5.5.5/dns-query#DIRECT',
-  'https://1.12.12.12/dns-query#DIRECT',
-];
-const foreignDNS = [
-  `https://8.8.8.8/dns-query#${NODE_GROUP_NAME}`,
-  `https://1.1.1.1/dns-query#${NODE_GROUP_NAME}`,
-];
-
-function hostSpecificity(pattern) {
-  if (pattern.startsWith('+.')) return 2;
-  if (pattern.startsWith('.')) return 1;
-  if (pattern.includes('*')) return 0;
-  return 3;
+function isCommonDns(dns) {
+  let raw = String(dns ?? '').trim().split('#', 1)[0].trim().toLowerCase();
+  if (!raw || /^(?:system|dhcp|rcode)(?::|$)/i.test(raw)) return true;
+  if (COMMON_DNS_IPS.has(raw)) return true;
+  const host = extractDnsHost(dns);
+  return host === null ? COMMON_DNS_IPS.has(raw.replace(/:\d+$/, '')) : COMMON_DNS_IPS.has(host) || COMMON_DNS_REGEX.test(host);
 }
 
-function matchDomainPattern(pattern, domains) {
-  pattern = pattern.toLowerCase();
-
-  if (!pattern.includes('*') && !pattern.startsWith('+.') && !pattern.startsWith('.')) {
-    return typeof domains === 'string'
-      ? domains.toLowerCase() === pattern
-      : [...domains].some((d) => d.toLowerCase() === pattern);
-  }
-
-  const domainList = typeof domains === 'string' ? [domains.toLowerCase()] : [...domains].map((d) => d.toLowerCase());
-
-  if (pattern.includes('*')) {
-    // Mihomo 域名树中 * 只匹配单级标签（component/trie/domain.go），这里保持一致
-    const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+');
-    const regex = new RegExp(`^${escaped}$`, 'i');
-    return domainList.some((d) => regex.test(d));
-  }
-
-  if (pattern.startsWith('+.')) {
-    const suffix = pattern.slice(2);
-    return domainList.some((d) => d === suffix || d.endsWith(`.${suffix}`));
-  }
-
-  if (pattern.startsWith('.')) {
-    const suffix = pattern.slice(1);
-    return domainList.some((d) => d.endsWith(`.${suffix}`));
-  }
-
-  return false;
+// fake-ip-filter 条目校验：规则语法、空标签、空白会让内核拒收，不能继承
+function isValidFakeIpPattern(pattern) {
+  if (typeof pattern !== 'string') return false;
+  const body = pattern.startsWith('+.') ? pattern.slice(2) : pattern.startsWith('.') ? pattern.slice(1) : pattern;
+  if (!body || /[\s,:/]/.test(body)) return false;
+  return body.split('.').every((label) => label.length > 0);
 }
 
-function hasNonEmptyHeader(headers, name) {
-  if (!isPlainObject(headers)) return false;
-  const key = Object.keys(headers).find((item) => item.toLowerCase() === name.toLowerCase());
-  if (!key) return false;
-  const value = headers[key];
-  if (Array.isArray(value)) return value.some((item) => typeof item === 'string' && item.trim() !== '');
-  return typeof value === 'string' ? value.trim() !== '' : value !== null && value !== undefined;
+// 同机场同解析器的节点域名收敛成 +.父域名：分组取去首段（末两段会把
+// a.example.co.uk 与 b.other.co.uk 误塌成 +.co.uk）；覆盖解析器自身域名时不合并
+function simplifyDomainPolicy(policy) {
+  const resolverHosts = new Set();
+  for (const dns of Object.values(policy)) {
+    for (const item of Array.isArray(dns) ? dns : [dns]) {
+      const host = extractDnsHost(item);
+      if (host) resolverHosts.add(host);
+    }
+  }
+  const coversResolver = (suffix) => [...resolverHosts].some((h) => h === suffix || h.endsWith(`.${suffix}`));
+
+  const groups = new Map();
+  for (const [domain, dns] of Object.entries(policy)) {
+    const parts = domain.split('.');
+    const keep =
+      domain.startsWith('+.') || domain.startsWith('.') || domain.includes('*') ||
+      isIpAddress(domain) || parts.length < 3;
+    const key = keep ? `keep:${domain}` : parts.slice(1).join('.');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ domain, dns, dnsKey: JSON.stringify(Array.isArray(dns) ? [...dns].sort() : dns) });
+  }
+
+  const result = {};
+  for (const [key, entries] of groups) {
+    const sameDns = entries.every((e) => e.dnsKey === entries[0].dnsKey);
+    if (!key.startsWith('keep:') && entries.length >= 2 && sameDns && !coversResolver(key)) {
+      result[`+.${key}`] = entries[0].dns;
+    } else {
+      for (const e of entries) result[e.domain] = e.dns;
+    }
+  }
+  return result;
 }
 
-// 把节点 server 改成 IP 后，必须单独保留传输层 Host；顶层 proxy.host 不是 Mihomo 的通用字段。
+// 机场本地 DNS 方案：按 hosts 把节点 server 换 IP，原域名保留到 SNI/Host
 function transportHostPatch(proxy, server) {
   const network = String(proxy.network ?? '').toLowerCase();
 
@@ -257,21 +399,18 @@ function transportHostPatch(proxy, server) {
     const optionName = network === 'ws' ? 'ws-opts' : 'http-opts';
     const options = isPlainObject(proxy[optionName]) ? proxy[optionName] : {};
     const headers = isPlainObject(options.headers) ? options.headers : {};
-    if (hasNonEmptyHeader(headers, 'host')) return {};
-
-    // HTTP 头大小写不敏感：剔除残留的 host 空键，避免与 Host 并存产生两个 Host 头
-    const cleaned = Object.fromEntries(
-      Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'host'),
-    );
-
+    const hostKey = Object.keys(headers).find((k) => k.toLowerCase() === 'host');
+    const hostValue = hostKey ? headers[hostKey] : undefined;
+    const hasHost = Array.isArray(hostValue)
+      ? hostValue.some((v) => typeof v === 'string' && v.trim() !== '')
+      : typeof hostValue === 'string' && hostValue.trim() !== '';
+    if (hasHost) return {};
+    const cleaned = Object.fromEntries(Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'host'));
     return {
       [optionName]: {
         ...options,
-        headers: {
-          ...cleaned,
-          // WS 使用字符串；HTTP 传输的 headers 值是字符串数组。
-          Host: network === 'ws' ? server : [server],
-        },
+        // WS 的 Host 是字符串；HTTP 传输的 headers 值是字符串数组
+        headers: { ...cleaned, Host: network === 'ws' ? server : [server] },
       },
     };
   }
@@ -282,324 +421,157 @@ function transportHostPatch(proxy, server) {
     return { 'h2-opts': { ...options, host: [server] } };
   }
 
-  // gRPC 的 authority/SNI 由 servername 或 sni 保留，不需要额外的 Host 字段。
+  // gRPC 的 authority 由 servername/sni 承载，不需要额外 Host 字段
   return {};
 }
 
 function applyHostsToProxies(proxies, hosts) {
-  if (!hosts || typeof hosts !== 'object') return proxies;
+  if (!isPlainObject(hosts)) return proxies;
 
-  const hostEntries = Object.entries(hosts)
-    .filter(
-      ([, value]) => (typeof value === 'string' && value.length > 0) || (Array.isArray(value) && value.length > 0),
-    )
-    .sort((a, b) => hostSpecificity(b[0]) - hostSpecificity(a[0]));
+  const specificity = (pattern) =>
+    pattern.startsWith('+.') ? 2 : pattern.startsWith('.') ? 1 : pattern.includes('*') ? 0 : 3;
+  const entries = Object.entries(hosts)
+    .filter(([, v]) => (typeof v === 'string' && v.length > 0) || (Array.isArray(v) && v.length > 0))
+    .sort((a, b) => specificity(b[0]) - specificity(a[0]));
+  if (entries.length === 0) return proxies;
 
-  if (hostEntries.length === 0) return proxies;
-
-  const targetOf = (value) => {
-    if (Array.isArray(value)) value = value.find((v) => typeof v === 'string' && v.length > 0);
-    return typeof value === 'string' && value.length > 0 ? value : null;
-  };
-
-  const resolveCache = new Map();
+  // hosts 值可以指向另一个 hosts 键（链式映射），递归解到最终目标，环则放弃
   const resolveTarget = (pattern, value, stack = []) => {
-    if (resolveCache.has(pattern)) return resolveCache.get(pattern);
     if (stack.includes(pattern)) return null;
-
-    let target = targetOf(value);
-    if (!target) return null;
-
+    let target = Array.isArray(value) ? value.find((v) => typeof v === 'string' && v.length > 0) : value;
+    if (typeof target !== 'string' || target.length === 0) return null;
     if (hosts[target] && !isIpAddress(target)) {
-      stack.push(pattern);
-      target = resolveTarget(target, hosts[target], stack);
-      stack.pop();
+      return resolveTarget(target, hosts[target], [...stack, pattern]);
     }
-
-    resolveCache.set(pattern, target);
     return target;
   };
 
-  const domainEntries = [];
-  const wildcardEntries = [];
-
-  for (const [pattern, value] of hostEntries) {
-    const resolvedTarget = resolveTarget(pattern, value);
-    if (!resolvedTarget) continue;
-
-    if (pattern.includes('*') || pattern.startsWith('+.') || pattern.startsWith('.')) {
-      wildcardEntries.push([pattern, resolvedTarget]);
-    } else {
-      domainEntries.push([pattern.toLowerCase(), resolvedTarget]);
-    }
+  const exact = new Map();
+  const wildcard = [];
+  for (const [pattern, value] of entries) {
+    const target = resolveTarget(pattern, value);
+    if (!target) continue;
+    if (pattern.includes('*') || pattern.startsWith('+.') || pattern.startsWith('.')) wildcard.push([pattern, target]);
+    else exact.set(pattern.toLowerCase(), target);
   }
 
-  const domainMap = new Map(domainEntries);
-
+  const TLS_SNI_TYPES = new Set(['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
   return proxies.map((proxy) => {
     const server = proxy.server;
     if (typeof server !== 'string' || isIpAddress(server)) return proxy;
-
-    const lowerServer = server.toLowerCase();
-
-    let target = domainMap.get(lowerServer);
-
+    let target = exact.get(server.toLowerCase());
     if (!target) {
-      for (const [pattern, resolvedTarget] of wildcardEntries) {
-        if (matchDomainPattern(pattern, lowerServer)) {
-          target = resolvedTarget;
-          break;
-        }
+      for (const [pattern, resolved] of wildcard) {
+        if (matchDomainPattern(pattern, server)) { target = resolved; break; }
       }
     }
-
     if (!target) return proxy;
 
-    const proxyType = String(proxy.type ?? '').toLowerCase();
-    const isTrojanLike = ['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls'].includes(proxyType);
-    const isVmessLike = ['vless', 'vmess'].includes(proxyType);
-
+    const type = String(proxy.type ?? '').toLowerCase();
     return {
       ...proxy,
       server: target,
-      ...(isVmessLike && !proxy.servername && { servername: server }),
-      ...(isTrojanLike && !proxy.sni && { sni: server }),
+      ...((type === 'vless' || type === 'vmess') && !proxy.servername ? { servername: server } : {}),
+      ...(TLS_SNI_TYPES.has(type) && !proxy.sni ? { sni: server } : {}),
       ...transportHostPatch(proxy, server),
     };
   });
 }
 
-function stripDnsSuffix(dns) {
-  const str = String(dns);
-  const hashIndex = str.indexOf('#');
-  if (hashIndex === -1) return str;
+// 订阅 DNS 继承（字段级合并，仅限清单内字段）：
+// nameserver-policy、proxy-server-nameserver-policy、fake-ip-filter、hosts
+function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal, airportLocalDns) {
+  const srcProxyServer = toStringList(src['proxy-server-nameserver']);
 
-  const prefix = str.slice(0, hashIndex).trim();
-  const rawTarget = str.slice(hashIndex + 1).trim();
-  // mihomo 允许 `#DIRECT&ecs=...` 这类组合后缀；只取首个策略 token，
-  // 不把 ecs/h3 等参数误当成策略名，也不使用会误中 indirect 的 includes('direct')。
-  const policy = rawTarget.split('&')[0];
-
-  if (/^(direct|直连)$/i.test(policy)) return prefix + '#DIRECT';
-  if (policy === NODE_GROUP_NAME) return `${prefix}#${NODE_GROUP_NAME}`;
-
-  return prefix;
-}
-
-function isIpAddress(server) {
-  return (
-    /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(server) ||
-    server.includes(':')
-  );
-}
-
-// 统一提取 DNS 服务器主机名：兼容协议头、端口、路径及 #DIRECT/#策略组 后缀。
-// 只返回需要继承 hosts 的域名；IP、system、dhcp、rcode 等端点返回 null。
-function extractDnsHost(dns) {
-  // 先剥 # 后缀再判断 system/dhcp/rcode，否则 system#DIRECT 会把 system 当成主机名返回
-  let raw = String(dns ?? '').trim().split('#', 1)[0].trim();
-  if (!raw || /^(?:system|dhcp|rcode)(?::|$)/i.test(raw)) return null;
-  raw = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
-  raw = raw.split(/[/?]/, 1)[0].trim();
-  if (!raw) return null;
-
-  let host;
-  if (raw.startsWith('[')) {
-    const closingBracket = raw.indexOf(']');
-    if (closingBracket === -1) return null;
-    host = raw.slice(1, closingBracket);
-  } else {
-    // 仅在“非冒号主机 + 数字端口”时移除端口，避免截断裸 IPv6。
-    host = /^[^:]+:\d+$/.test(raw) ? raw.replace(/:\d+$/, '') : raw;
-  }
-
-  host = host.trim().toLowerCase().replace(/\.$/, '');
-  return host && !isIpAddress(host) ? host : null;
-}
-
-// 判断是否是"本地/任意地址"监听：127.0.0.1、0.0.0.0、::、:53 等都应视为机场私有 DNS 入口
-function isLocalDnsEndpoint(value) {
-  if (typeof value !== 'string') return false;
-  // 先剥掉协议头与 #DIRECT/#策略组 后缀，避免 udp://0.0.0.0:53、0.0.0.0:53#DIRECT 等写法漏判
-  let v = value.trim().toLowerCase().split('#', 1)[0].trim();
-  v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?]/, 1)[0].trim();
-  if (v === '') return false;
-  if (v.includes('127.0.0.1') || v.includes('localhost') || v.includes('[::1]')) return true;
-  return /^(?::\d+|0\.0\.0\.0(?::\d+)?|\[::\](?::\d+)?|::(?::\d+)?)$/.test(v);
-}
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-// 订阅里同一字段可能出现字符串或数组两种写法；统一成非空字符串数组，
-// 避免对字符串调用 some/filter，或把字符串展开成逐字符 DNS 列表。
-function toStringList(value) {
-  const list = Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
-  return list.filter((item) => typeof item === 'string').map((item) => item.trim()).filter(Boolean);
-}
-
-/**
- * 合并 DNS 策略里同一机场的节点域名：
- * hk1.airport.com / hk2.airport.com / jp3.airport.com 指向同一解析器时收敛成一条 `+.airport.com`，
- * 避免几十个节点各占一条 nameserver-policy。
- * 只合并「≥3 段 + 同后缀 + 解析器完全一致 + 至少 2 条」，其余原样保留。
- */
-function simplifyDomainPolicy(policy) {
-  // DoH/DoT/DoQ 服务器自身的主机名也由同一个 resolver 解析：
-  // 一旦把含它的后缀合并成 `+.suffix`，就会变成「用自己的域名解析自己」，启动即卡死，故这类后缀不合并
-  const resolverHosts = new Set();
-  for (const dns of Object.values(policy)) {
-    for (const item of Array.isArray(dns) ? dns : [dns]) {
-      const host = extractDnsHost(item);
-      if (host) resolverHosts.add(host);
-    }
-  }
-  const coversResolver = (suffix) =>
-    [...resolverHosts].some((host) => host === suffix || host.endsWith(`.${suffix}`));
-
-  const groups = new Map();
-
-  for (const [domain, dns] of Object.entries(policy)) {
-    const dnsKey = JSON.stringify(Array.isArray(dns) ? [...dns].sort() : dns);
-    const parts = domain.split('.');
-    const keep = domain.startsWith('+.') || domain.startsWith('.') || domain.includes('*') || parts.length < 3;
-    const key = keep ? `keep:${domain}` : parts.slice(-2).join('.');
-
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push({ domain, dns, dnsKey });
-  }
-
-  const result = {};
-  for (const [key, entries] of groups) {
-    const sameDns = entries.every(({ dnsKey }) => dnsKey === entries[0].dnsKey);
-    if (!key.startsWith('keep:') && entries.length >= 2 && sameDns && !coversResolver(key)) {
-      result[`+.${key}`] = entries[0].dns;
-    } else {
-      for (const { domain, dns } of entries) result[domain] = dns;
-    }
-  }
-
-  return result;
-}
-
-function buildDnsAndHostsConfig(config, filteredProxies, isIpv6, hasUsableProxy) {
-  const originalDnsConfig = isPlainObject(config.dns) ? config.dns : {};
-
-  const proxyServerNameservers = toStringList(originalDnsConfig['proxy-server-nameserver']);
-  const listenValue = originalDnsConfig['listen'];
-
-  // 兼容嗅探：若上游配置定义了本地回环/任意地址 DNS 监听，或 proxy-server 指向该地址，则自动按 hosts 映射重写节点 server
-  const shouldRewriteByHosts =
-    isLocalDnsEndpoint(listenValue) ||
-    proxyServerNameservers.some((dns) => isLocalDnsEndpoint(String(dns)));
-
-  const mappedProxies = shouldRewriteByHosts ? applyHostsToProxies(filteredProxies, config.hosts) : filteredProxies;
-
-  const activeNodeServers = new Set([
-    ...filteredProxies
-      .filter((proxy) => typeof proxy.server === 'string')
-      .map((proxy) => proxy.server.toLowerCase())
-      .filter((server) => !isIpAddress(server)),
-    ...mappedProxies
-      .filter((proxy) => typeof proxy.server === 'string')
-      .map((proxy) => proxy.server.toLowerCase())
-      .filter((server) => !isIpAddress(server)),
-  ]);
-
-  const isCommonDns = (dns) => {
-    // 先剥掉 #DIRECT/#策略组 等后缀再判断，避免 system#DIRECT、2400:3200::1#DIRECT 失配
-    let raw = String(dns ?? '').trim().split('#', 1)[0].trim().toLowerCase();
-    if (!raw || /^(?:system|dhcp|rcode)(?::|$)/i.test(raw)) return true;
-    if (commonDnsIps.has(raw)) return true;
-
-    raw = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?]/, 1)[0].trim();
-    let host;
-    if (raw.startsWith('[')) {
-      const end = raw.indexOf(']');
-      host = end === -1 ? raw : raw.slice(1, end);
-    } else {
-      // 仅在「非冒号主机 + 数字端口」时移除端口，避免把裸 IPv6 截断
-      host = /^[^:]+:\d+$/.test(raw) ? raw.replace(/:\d+$/, '') : raw;
-    }
-    host = host.replace(/\.$/, '');
-    return commonDnsIps.has(host) || commonDnsRegex.test(host);
-  };
-
-  const privateProxyServerNameservers = shouldRewriteByHosts
+  // 继承机场的私有解析器：只收「非公共、非本地失效」的条目，剥掉策略后缀
+  const inheritedPrivate = airportLocalDns
     ? []
-    : proxyServerNameservers.map(stripDnsSuffix).filter((dns) => dns.length > 0 && !isCommonDns(dns));
-
-  // 触发本地嗅探重写时，机场声明的本地回环 DNS 已随 listen 一并失效，不能再写回任何解析策略
-  const isDeadLocalResolver = (dns) => shouldRewriteByHosts && isLocalDnsEndpoint(dns);
-
-  const privateDNS = [
+    : srcProxyServer.map(stripDnsSuffix).filter((d) => d && !isCommonDns(d));
+  const privateDns = [
     ...new Set(
-      [...toStringList(originalDnsConfig['nameserver']), ...privateProxyServerNameservers]
+      [...toStringList(src.nameserver), ...inheritedPrivate]
         .map(stripDnsSuffix)
-        .filter((dns) => dns.length > 0 && !isCommonDns(dns) && !isDeadLocalResolver(dns)),
+        .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d)),
     ),
   ];
 
-  const matchedProxyPolicy = {};
-  for (const [domain, dns] of Object.entries({
-    ...(isPlainObject(originalDnsConfig['nameserver-policy']) ? originalDnsConfig['nameserver-policy'] : {}),
-    ...(isPlainObject(originalDnsConfig['proxy-server-nameserver-policy'])
-      ? originalDnsConfig['proxy-server-nameserver-policy']
-      : {}),
-  })) {
-    if (!matchDomainPattern(domain, activeNodeServers)) continue;
-
-    const stripedDns = Array.isArray(dns)
-      ? toStringList(dns)
-          .map(stripDnsSuffix)
-          .filter(Boolean)
-          .filter((item) => !isDeadLocalResolver(item))
-      : typeof dns === 'string' && !isDeadLocalResolver(stripDnsSuffix(dns))
-        ? stripDnsSuffix(dns)
-        : '';
-    if ((Array.isArray(stripedDns) && stripedDns.length === 0) || stripedDns === '') continue;
-
-    matchedProxyPolicy[domain] = stripedDns;
+  // 节点解析策略只保留能命中现存节点域名的条目
+  const policy = {};
+  const srcPolicies = {
+    ...(isPlainObject(src['nameserver-policy']) ? src['nameserver-policy'] : {}),
+    ...(isPlainObject(src['proxy-server-nameserver-policy']) ? src['proxy-server-nameserver-policy'] : {}),
+  };
+  for (const [domain, dns] of Object.entries(srcPolicies)) {
+    if (!matchDomainPattern(domain, nodeServers)) continue;
+    const cleaned = (Array.isArray(dns) ? toStringList(dns) : toStringList([dns]))
+      .map(stripDnsSuffix)
+      .filter((d) => d && !isDeadLocal(d));
+    if (cleaned.length > 0) policy[domain] = Array.isArray(dns) ? cleaned : cleaned[0];
   }
+  // 有私有解析器但没有任何策略命中时，给每个节点域名都绑上私有解析器
+  if (privateDns.length > 0 && Object.keys(policy).length === 0) {
+    for (const domain of nodeServers) policy[domain] = privateDns;
+  }
+  // 仅当策略精确覆盖全部节点域名时才做合并（理由见 simplifyDomainPolicy）
+  const policyDomains = Object.keys(policy);
+  const coversAll =
+    nodeServers.size === policyDomains.length &&
+    policyDomains.every((d) => nodeServers.has(d.toLowerCase()));
+  const proxyServerPolicy = coversAll ? simplifyDomainPolicy(policy) : policy;
 
-  if (privateDNS.length > 0 && Object.keys(matchedProxyPolicy).length === 0) {
-    for (const domain of activeNodeServers) {
-      matchedProxyPolicy[domain] = privateDNS;
+  // fake-ip 输出固定 blacklist；仅未声明/blacklist 时继承用户条目（rule/whitelist 语义不同）
+  const srcMode = src['fake-ip-filter-mode'];
+  const canInherit =
+    srcMode === undefined || (typeof srcMode === 'string' && srcMode.trim().toLowerCase() === 'blacklist');
+  const inheritedFilter = canInherit ? toStringList(src['fake-ip-filter']).filter(isValidFakeIpPattern) : [];
+
+  // hosts 全量保留订阅条目，只跳过值不合规的（数字/对象/空数组会让内核拒收）
+  const hosts = { ...EXTRA_HOSTS };
+  if (isPlainObject(config.hosts)) {
+    for (const [pattern, value] of Object.entries(config.hosts)) {
+      const list = toStringList(value);
+      if (list.length === 0) continue;
+      hosts[pattern] = Array.isArray(value) ? list : list[0];
     }
   }
 
-  // 只有策略精确覆盖全部活动节点域名时才压缩；部分覆盖若合并成 +.suffix，
-  // 会把原本没有私有 DNS 策略的其他节点也扩进去，改变解析路径。
-  const matchedPolicyDomains = Object.keys(matchedProxyPolicy);
-  const coversAllNodeDomains =
-    activeNodeServers.size === matchedPolicyDomains.length &&
-    matchedPolicyDomains.every((domain) => activeNodeServers.has(domain.toLowerCase()));
-  const proxyServerPolicy = coversAllNodeDomains ? simplifyDomainPolicy(matchedProxyPolicy) : matchedProxyPolicy;
+  return { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts };
+}
 
-  // 输出固定为 blacklist。原配置若是 rule 模式，即使条目长得像普通域名，
-  // 其含义也相反（rule 模式命中用 fake-ip，blacklist 命中用真实 IP），因此不能继承。
-  const sourceFilterMode = originalDnsConfig['fake-ip-filter-mode'];
-  const canInheritFilter =
-    sourceFilterMode === undefined ||
-    (typeof sourceFilterMode === 'string' && sourceFilterMode.trim().toLowerCase() === 'blacklist');
-  const originalFakeIpFilter = canInheritFilter ? toStringList(originalDnsConfig['fake-ip-filter']) : [];
-  const proxyFakeIpFilter = originalFakeIpFilter.filter((pattern) => {
-    // 旧 rule-set 引用可能指向已被本脚本重建掉的 provider，不能带入新配置
-    if (/^(?:rule-set:|RULE-SET,|GEOSITE,|DOMAIN(?:-SUFFIX|-KEYWORD|-REGEX)?,|IP-CIDR6?,|MATCH,)/i.test(pattern)) {
-      return false;
-    }
-    return matchDomainPattern(pattern, activeNodeServers);
-  });
+// 注：policy/follow-policy/respect-rules 都以对应的 nameserver 非空为生效前提，下方恒输出
+function buildDns(config, proxies, hasUsableProxy, isIpv6) {
+  const src = isPlainObject(config.dns) ? config.dns : {};
+
+  // 机场私有 DNS 方案探测：dns.listen 是本地端点，或 proxy-server 指向本地端点
+  const srcProxyServer = toStringList(src['proxy-server-nameserver']);
+  const airportLocalDns = isLocalDnsEndpoint(src.listen) || srcProxyServer.some(isLocalDnsEndpoint);
+
+  // 命中该方案时其本地解析器已失效，继承时排除（isDeadLocal）
+  const effectiveProxies = airportLocalDns ? applyHostsToProxies(proxies, config.hosts) : proxies;
+  const isDeadLocal = (dns) => airportLocalDns && isLocalDnsEndpoint(dns);
+
+  const nodeServers = new Set(
+    effectiveProxies
+      .map((p) => (typeof p.server === 'string' ? p.server.toLowerCase() : ''))
+      .filter((s) => s && !isIpAddress(s)),
+  );
+
+  const { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts } = inheritSubscriptionDns(
+    config,
+    src,
+    nodeServers,
+    isDeadLocal,
+    airportLocalDns,
+  );
 
   const dns = {
     enable: true,
     ipv6: isIpv6,
     'respect-rules': true,
     'use-hosts': true,
+    'use-system-hosts': true,
     'cache-algorithm': 'arc',
     'cache-max-size': 4096,
-    'use-system-hosts': true,
     'enhanced-mode': 'fake-ip',
     'fake-ip-range': '198.18.0.1/15',
     'fake-ip-range6': '2001:2::1/48',
@@ -614,259 +586,58 @@ function buildDnsAndHostsConfig(config, filteredProxies, isIpv6, hasUsableProxy)
         'time.*.com',
         'time.*.apple.com',
         '+.pool.ntp.org',
-        ...proxyFakeIpFilter,
+        ...inheritedFilter,
       ]),
     ],
-    // 节点服务器域名解析：优先继承专线专属私有 DNS，未提供时由加密 DoH 兜底（防明文污染）
+    // 节点域名解析：优先机场私有解析器，再加密 DoH 兜底（防明文污染）
     'proxy-server-nameserver':
-      privateProxyServerNameservers.length > 0
-        ? [...new Set([...privateProxyServerNameservers, ...chinaProxyServerDNS])]
-        : chinaProxyServerDNS,
-    ...(Object.keys(proxyServerPolicy).length > 0 && {
-      'proxy-server-nameserver-policy': proxyServerPolicy,
-    }),
-    // 引导 DNS：纯明文 IP，无证书校验与时钟死锁隐患，冷启动一毫秒秒开
-    'default-nameserver': chinaBootstrapDNS,
-    // 无可用节点时（订阅为空或全被过滤）不要指向代理组，否则等于「直连 8.8.8.8 的 DoH」，国内必然解析失败
-    nameserver: hasUsableProxy ? foreignDNS : chinaDNS,
+      inheritedPrivate.length > 0 ? [...new Set([...inheritedPrivate, ...PROXY_SERVER_DNS])] : PROXY_SERVER_DNS,
+    ...(Object.keys(proxyServerPolicy).length > 0 && { 'proxy-server-nameserver-policy': proxyServerPolicy }),
+    'default-nameserver': BOOTSTRAP_DNS,
+    // 无可用出口时不能指向代理组：那等于让国内网络直连 8.8.8.8 的 DoH，必然失败
+    nameserver: hasUsableProxy ? FOREIGN_DNS : CN_DNS,
     'nameserver-policy': {
       'rule-set:private': 'system',
-      // 这些域名在路由中固定 DIRECT；首次真实解析也使用国内 DNS，避免 GeoDNS 结果与出口区域相反。
-      // 每个 rule-set 单独成键：Mihomo 下与逗号多值写法等价，Concord 等内核不依赖多值解析更稳。
-      'rule-set:cn': chinaDNS,
-      'rule-set:apple_cn': chinaDNS,
-      'rule-set:microsoft_cn': chinaDNS,
-      'rule-set:steam_cn': chinaDNS,
-      'time.*.com': chinaDNS,
-      'time.*.apple.com': chinaDNS,
-      '+.pool.ntp.org': chinaDNS,
+      // 固定直连的域名解析也用国内 DNS；rule-set 每个单独成键
+      'rule-set:cn': CN_DNS,
+      'rule-set:apple_cn': CN_DNS,
+      'rule-set:microsoft_cn': CN_DNS,
+      'rule-set:steam_cn': CN_DNS,
+      'time.*.com': CN_DNS,
+      'time.*.apple.com': CN_DNS,
+      '+.pool.ntp.org': CN_DNS,
     },
-    'direct-nameserver': chinaDirectDNS,
+    'direct-nameserver': DIRECT_DNS,
     'direct-nameserver-follow-policy': true,
   };
 
-  const targetHostDomains = new Set([
-    ...filteredProxies
-      .filter((proxy) => typeof proxy.server === 'string')
-      .map((proxy) => proxy.server.toLowerCase())
-      .filter((server) => !isIpAddress(server)),
-    ...activeNodeServers,
-  ]);
-  const extractResolvers = [
-    ...Object.values(matchedProxyPolicy).flatMap(toStringList),
-    ...(isPlainObject(originalDnsConfig['proxy-server-nameserver-policy'])
-      ? Object.values(originalDnsConfig['proxy-server-nameserver-policy']).flatMap(toStringList)
-      : []),
-    ...privateProxyServerNameservers,
-  ];
-  extractResolvers.forEach((resolver) => {
-    const host = extractDnsHost(resolver);
-    if (host) targetHostDomains.add(host);
-  });
-
-  const rawHosts = isPlainObject(config.hosts) ? config.hosts : {};
-  const projectedHosts = {};
-  for (const [hPattern, hValue] of Object.entries(rawHosts)) {
-    if (matchDomainPattern(hPattern, targetHostDomains)) {
-      projectedHosts[hPattern] = hValue;
-    }
-  }
-
-  const hosts = {
-    ...EXTRA_HOSTS,
-    ...projectedHosts,
-  };
-
-  return { dns, hosts, proxies: mappedProxies };
+  return { dns, hosts, proxies: effectiveProxies };
 }
 
-function main(config) {
-  // 异常输入兜底：客户端桥接异常时宁可产出一份保底配置，也不要让脚本抛错导致整个配置覆写失败
-  if (!isPlainObject(config)) config = {};
-  const originalProxies = Array.isArray(config.proxies) ? config.proxies : [];
-
-  const rawFiltered = originalProxies.filter((proxy) => {
-    if (!isPlainObject(proxy)) return false;
-    const type = String(proxy.type ?? '').toLowerCase();
-    if (type === 'direct' || type === 'reject' || type === 'rematch') return false;
-    // 无名节点保留会生成非法策略组配置，直接跳过
-    if (typeof proxy.name !== 'string' || proxy.name.trim() === '') return false;
-    return !isInfoNode(proxy.name);
-  });
-
-  // 节点名去重与改名：
-  // 1) 与内核内置名/策略组名同名 → 必须改，否则内核拒绝整份配置
-  // 2) 机场重复下发同名节点 → 加序号，保证组内引用唯一
-  // 3) 改名会打断 dialer-proxy（链式代理）的按名引用，最后统一修正或摘除
-  const takenNames = new Set(rawFiltered.map((p) => p.name));
-  const reservedNames = new Set([NODE_GROUP_NAME, ...RESERVED_PROXY_NAMES]);
-  const assignedNames = new Set();
-  const renameMap = new Map();
-  const filteredProxies = [];
-  let renamedCount = 0;
-
-  const freeName = (base) => {
-    let count = 2;
-    while (
-      takenNames.has(`${base} ${count}`) ||
-      assignedNames.has(`${base} ${count}`) ||
-      reservedNames.has(`${base} ${count}`)
-    ) {
-      count++;
-    }
-    return `${base} ${count}`;
-  };
-
-  for (const proxy of rawFiltered) {
-    const name = proxy.name;
-
-    if (reservedNames.has(name)) {
-      const newName = freeName(name);
-      // 只记首个映射：多个同名节点被改时，引用方跟随先出现的那个
-      if (!renameMap.has(name)) renameMap.set(name, newName);
-      assignedNames.add(newName);
-      filteredProxies.push({ ...proxy, name: newName });
-      renamedCount++;
-      continue;
-    }
-
-    if (!assignedNames.has(name)) {
-      assignedNames.add(name);
-      filteredProxies.push({ ...proxy });
-      continue;
-    }
-
-    const newName = freeName(name);
-    assignedNames.add(newName);
-    filteredProxies.push({ ...proxy, name: newName });
-    renamedCount++;
-  }
-
-  // dialer-proxy 指向的节点若被过滤或改名，内核会以
-  // "dialer-proxy [X] not found"（config/utils.go:158）拒绝整份配置，这里逐条修正或摘除
-  const finalNames = new Set(filteredProxies.map((p) => p.name));
-  let dialerFixed = 0;
-  for (const proxy of filteredProxies) {
-    const target = proxy['dialer-proxy'];
-    if (typeof target !== 'string' || target === '') continue;
-    if (finalNames.has(target)) continue;
-    // DIRECT / REJECT 等内置出站永远有效，不要因为「恰好有个同名节点被改名」就把引用带偏
-    if (RESERVED_PROXY_NAMES.has(target)) continue;
-    if (renameMap.has(target)) {
-      proxy['dialer-proxy'] = renameMap.get(target);
-    } else {
-      delete proxy['dialer-proxy'];
-    }
-    dialerFixed++;
-  }
-
-  // 链式代理成环（自指 A→A，或 A→B→A）会被内核以 "circular dialer-proxy dependency" 拒绝。
-  // 沿链走访，发现回到当前路径上的节点时摘掉该节点的 dialer-proxy 以破环
-  const byName = new Map(filteredProxies.map((p) => [p.name, p]));
-  const dialerOf = new Map();
-  for (const proxy of filteredProxies) {
-    const target = proxy['dialer-proxy'];
-    if (typeof target === 'string' && target !== '' && byName.has(target)) {
-      dialerOf.set(proxy.name, target);
-    }
-  }
-  const visitState = new Map(); // 1=在当前走访路径上 2=已确认无环
-  for (const start of dialerOf.keys()) {
-    if (visitState.has(start)) continue;
-    const path = [];
-    let cursor = start;
-    while (dialerOf.has(cursor) && !visitState.has(cursor)) {
-      visitState.set(cursor, 1);
-      path.push(cursor);
-      cursor = dialerOf.get(cursor);
-    }
-    if (visitState.get(cursor) === 1) {
-      // cursor 在当前路径上 → 存在环，摘掉环入口节点的 dialer-proxy
-      dialerOf.delete(cursor);
-      delete byName.get(cursor)['dialer-proxy'];
-      dialerFixed++;
-    }
-    for (const name of path) visitState.set(name, 2);
-  }
-
-  const isIpv6 =
-    config['ipv6'] !== undefined
-      ? Boolean(config['ipv6'])
-      : (config.dns && config.dns['ipv6'] !== undefined ? Boolean(config.dns['ipv6']) : DEFAULT_IPV6);
-
-  const proxyProviders = isPlainObject(config['proxy-providers']) ? config['proxy-providers'] : {};
-  const hasProviders = Object.keys(proxyProviders).length > 0;
-  // 有内联节点或有 provider，才算"有可用出口"，供 DNS 决定是否把解析交给代理组
-  const hasUsableProxy = filteredProxies.length > 0 || hasProviders;
-
-  const { dns, hosts, proxies: mappedProxies } = buildDnsAndHostsConfig(
-    config,
-    filteredProxies,
-    isIpv6,
-    hasUsableProxy,
-  );
-
-  // uTLS 指纹只对基于 TCP 的 TLS 生效；hysteria2 / tuic 走 QUIC，不适用
-  const fpTypes = ['trojan', 'vless', 'vmess'];
-  for (let i = 0; i < mappedProxies.length; i++) {
-    // 复制一份再修改，避免改动原始订阅对象
-    const proxy = { ...mappedProxies[i] };
-    mappedProxies[i] = proxy;
-    // 清理节点中的 null/undefined 异常键值（如某些 Hysteria2 节点下发的 up: null, down: null）
-    for (const [k, v] of Object.entries(proxy)) {
-      if (v === null || v === undefined) {
-        delete proxy[k];
-      }
-    }
-
-    const proxyType = String(proxy.type ?? '').toLowerCase();
-    if (fpTypes.includes(proxyType) && !proxy['client-fingerprint']) {
-      // 普通 TLS（含 trojan 默认 TLS）补 Chrome 指纹；
-      // Reality 必须依赖 uTLS，最新 Mihomo 已移除 global-client-fingerprint，缺指纹会直接报错，故同样补上；已有指纹则不覆盖
-      if (proxyType === 'trojan' || proxy.tls || proxy['reality-opts']) {
-        proxy['client-fingerprint'] = 'chrome';
-      }
-    }
-  }
-
-  const proxyNames = mappedProxies.map((p) => p.name);
-
-  // 诊断输出：在客户端日志里能看到本次覆写到底做了什么，避免"节点莫名少了几个"只能靠猜
-  if (typeof console !== 'undefined' && typeof console.log === 'function') {
-    console.log(
-      `[覆写] 节点 ${originalProxies.length} → ${finalNames.size}` +
-        `｜剔除 ${originalProxies.length - rawFiltered.length}` +
-        `｜改名 ${renamedCount}｜dialer 修正 ${dialerFixed}` +
-        `｜provider ${Object.keys(proxyProviders).length}`,
-    );
-  }
-
-  const nodeGroup = {
-    ...selectBaseOption,
-    name: NODE_GROUP_NAME,
+function buildGroups(proxyNames, providerNames) {
+  const group = {
+    name: GROUP_NAME,
+    type: 'select',
+    url: 'https://www.gstatic.com/generate_204',
+    'expected-status': 204,
+    'empty-fallback': 'REJECT',
     icon: 'https://fastly.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color/Proxy.png',
   };
+  if (proxyNames.length > 0) group.proxies = proxyNames;
+  else if (providerNames.length === 0) group.proxies = ['DIRECT']; // 全空兜底，保证组可引用
+  if (providerNames.length > 0) group.use = providerNames;
+  return [group];
+}
 
-  if (proxyNames.length > 0) {
-    nodeGroup.proxies = proxyNames;
-  } else if (!hasProviders) {
-    nodeGroup.proxies = ['DIRECT'];
-  }
-
-  if (hasProviders) {
-    nodeGroup.use = Object.keys(proxyProviders);
-  }
-
-  const proxyGroups = [nodeGroup];
-
-  // 规则链：内网/系统协议直连 -> DoT 拦截 -> 广告拦截 -> 国内直连 -> 国外QUIC拦截 -> 兜底出海
-  const rules = [
-    // TUN 虚拟网卡保留网段（新版 Mihomo 已内置跳过 TUN 地址段转发，此处为冗余兜底，兼容旧内核）
+// 规则链自上而下匹配；自定义规则置于全部内置规则之前
+function buildRules() {
+  return [
+    ...toStringList(CUSTOM_RULES),
+    // TUN 假 IP 网段保留（冗余兜底）
     'IP-CIDR,198.18.0.0/30,REJECT,no-resolve',
     'AND,((DST-PORT,123),(NETWORK,udp)),DIRECT',
     'RULE-SET,private,DIRECT',
     'RULE-SET,private_ip,DIRECT',
-    // DoT 拦截放到内网规则之后，避免把路由器/自建 AdGuard 的内网 DoT 一起掐掉
     'DST-PORT,853,REJECT',
     'RULE-SET,apple_cn,DIRECT',
     'RULE-SET,microsoft_cn,DIRECT',
@@ -874,15 +645,113 @@ function main(config) {
     'RULE-SET,ads,REJECT',
     'RULE-SET,cn,DIRECT',
     'RULE-SET,cn_ip,DIRECT,no-resolve',
-    // 国内域名/IP 已在上面直连，此处拦截剩余的国外 QUIC
-    ...blockForeignQuic,
-    `MATCH,${NODE_GROUP_NAME}`,
+    // QUIC 拦截自包含：NOT 排除国内域名/IP 规则集，不依赖规则顺序
+    'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,cn),(RULE-SET,cn_ip,no-resolve)))))),REJECT',
+    `MATCH,${GROUP_NAME}`,
   ];
+}
 
-  const newConfig = {
+// 开放远程控制却没设密码时把公网控制器收敛到回环（安全底线，两种模式都执行）
+function convergeController(out) {
+  const controller = out['external-controller'];
+  if (out.secret || typeof controller !== 'string' || controller.length === 0) return;
+  if (/^(?:127\.0\.0\.1|localhost|\[::1\]):/i.test(controller)) return;
+  const port = (controller.match(/:(\d+)$/) || [])[1] || '9090';
+  out['external-controller'] = `127.0.0.1:${port}`;
+}
+
+// 删除与客户端职责重叠的键，避免同一键在订阅与客户端设置两处双写冲突
+function adaptForClient(out, src) {
+  if (!OPTIONS.cleanup) {
+    // 保底模式：只清掉必然引发客户端报错/冲突的项，其余保留订阅原值
+    if (!out['mixed-port'] && !out.port) out['mixed-port'] = 7890;
+    delete out.tun;
+    delete out['clash-for-android'];
+    if (!OPTIONS.allowRemoteController) {
+      delete out['external-ui'];
+      delete out['external-ui-url'];
+    } else {
+      convergeController(out);
+    }
+    for (const key of Object.keys(out)) if (key.startsWith('cfw-')) delete out[key];
+    return;
+  }
+
+  // 端口收敛：分离端口（http/socks/redir/tproxy）删除，统一 mixed-port
+  delete out.port;
+  delete out['socks-port'];
+  delete out['redir-port'];
+  delete out['tproxy-port'];
+  if (!out['mixed-port']) out['mixed-port'] = 7890;
+
+  // 监听与网卡：交还客户端网络设置页
+  delete out['bind-address'];
+  delete out['allow-lan'];
+  delete out['interface-name'];
+  delete out['routing-mark'];
+
+  // 控制器与面板默认交还客户端，开放远程控制时才保留
+  if (!OPTIONS.allowRemoteController) {
+    delete out.secret;
+    delete out['external-controller'];
+    delete out['external-controller-tls'];
+    delete out['external-ui'];
+    delete out['external-ui-url'];
+  } else {
+    if (!out['external-ui']) out['external-ui'] = 'ui';
+    if (!out['external-ui-url']) {
+      out['external-ui-url'] = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
+    }
+    convergeController(out);
+  }
+
+  // 内核行为开关：由客户端/内核自身管理，订阅写死只会冲突
+  delete out.tun;
+  delete out.sniffer;
+  delete out.experimental;
+  delete out.ebpf;
+  delete out['find-process-mode'];
+  delete out['geodata-mode'];
+  delete out['geox-url'];
+  // 全局指纹键已被内核移除，指纹逐节点补
+  delete out['global-client-fingerprint'];
+
+  // 历史客户端残留键
+  delete out['url-rewrite'];
+  delete out.script;
+  delete out['clash-for-android'];
+  for (const key of Object.keys(out)) {
+    if (key.startsWith('cfw-') || key.startsWith('clash-')) delete out[key];
+  }
+}
+
+function main(config) {
+  // 入参异常时按空配置处理，不抛错
+  if (!isPlainObject(config)) config = {};
+  const rawProxies = Array.isArray(config.proxies) ? config.proxies : [];
+
+  // 节点层 + 供给层
+  const { proxies: processed, stats } = processProxies(rawProxies);
+  const providers = sanitizeProviders(config['proxy-providers']);
+  const providerNames = Object.keys(providers);
+  const hasUsableProxy = processed.length > 0 || providerNames.length > 0;
+
+  const isIpv6 =
+    config.ipv6 !== undefined
+      ? Boolean(config.ipv6)
+      : isPlainObject(config.dns) && config.dns.ipv6 !== undefined
+        ? Boolean(config.dns.ipv6)
+        : OPTIONS.defaultIpv6;
+
+  // DNS 层（可能按 hosts 改写节点 server，以其返回的 proxies 为准）
+  const { dns, hosts, proxies } = buildDns(config, processed, hasUsableProxy, isIpv6);
+
+  // 装配
+  const out = {
     ...config,
     dns,
     hosts,
+    ipv6: isIpv6,
     'unified-delay': true,
     'tcp-concurrent': true,
     'keep-alive-idle': 300,
@@ -890,137 +759,30 @@ function main(config) {
     profile: {
       'store-selected': true,
       'store-fake-ip': true,
-      // 用户/客户端已声明的 profile 选项优先，避免把界面上关掉的开关又打开
+      // 订阅/客户端已声明的 profile 选项优先，不反向覆盖
       ...(isPlainObject(config.profile) ? config.profile : {}),
     },
-    proxies: [...mappedProxies],
-    'proxy-groups': proxyGroups,
-    'rule-providers': ruleProviders,
-    rules,
+    proxies,
+    'proxy-groups': buildGroups(proxies.map((p) => p.name), providerNames),
+    'rule-providers': RULE_PROVIDERS,
+    rules: buildRules(),
   };
+  if (!out.mode) out.mode = 'rule';
+  if (!out['log-level']) out['log-level'] = 'warning';
+  if (providerNames.length > 0) out['proxy-providers'] = finalizeProviders(providers);
+  else delete out['proxy-providers'];
 
-  // 尊重客户端与上游设置：未提供时才赋予安全保底，不强行覆盖用户在界面自定义的端口与偏好
-  newConfig['ipv6'] = isIpv6;
-  if (!newConfig['mode']) {
-    newConfig['mode'] = 'rule';
-  }
-  if (!newConfig['log-level']) {
-    newConfig['log-level'] = 'warning';
-  }
+  // 适配层
+  adaptForClient(out, config);
 
-  if (ENABLE_CONFIG_CLEANUP) {
-    // 1. 局域网控制权归还客户端 GUI：剔除 bind-address 与硬编码网卡，恢复界面开关绝对控制
-    delete newConfig['bind-address'];
-    delete newConfig['allow-lan'];
-    delete newConfig['interface-name'];
-    delete newConfig['routing-mark'];
-
-    // 2. 端口收敛：剔除多余分离端口，统一使用 mixed-port
-    delete newConfig['port'];
-    delete newConfig['socks-port'];
-    delete newConfig['redir-port'];
-    delete newConfig['tproxy-port'];
-
-    // 确保混合端口保底存在
-    if (!newConfig['mixed-port']) {
-      newConfig['mixed-port'] = 7890;
-    }
-
-    // 3. 控制面板：默认把控制器整个交还给客户端
-    //    - FlClash 会自己接管监听地址；订阅里写死的 external-controller 会被忽略，
-    //      在 Concord 内核下还会多一条 host_owned_key 告警
-    //    - 机场下发的 secret 常与客户端面板设置冲突，导致「面板连不上」
-    //    需要第三方面板/远程管理时把 ALLOW_REMOTE_CONTROLLER 设为 true，
-    //    secret、监听地址与面板 UI 都会完整保留
-    if (!ALLOW_REMOTE_CONTROLLER) {
-      delete newConfig['secret'];
-      delete newConfig['external-controller'];
-      delete newConfig['external-controller-tls'];
-      delete newConfig['external-ui'];
-      delete newConfig['external-ui-url'];
-    }
-
-    // 4. 底层探测保护：消除移动端无权限时的频繁日志与发热
-    delete newConfig['tun'];
-    delete newConfig['sniffer'];
-    delete newConfig['experimental'];
-    delete newConfig['ebpf'];
-    delete newConfig['find-process-mode'];
-    delete newConfig['geodata-mode'];
-    delete newConfig['geox-url'];
-
-    // 5. 客户端历史残留参数清理
-    delete newConfig['url-rewrite'];
-    delete newConfig['script'];
-    delete newConfig['clash-for-android'];
-    // 面板 UI：FlClash 本地没有 ui 目录，带 external-ui 会直接报错；
-    // 只有在显式开放远程控制时才补齐 zashboard，否则一律剔除
-    if (ALLOW_REMOTE_CONTROLLER) {
-      if (!newConfig['external-ui']) newConfig['external-ui'] = 'ui';
-      if (!newConfig['external-ui-url']) {
-        newConfig['external-ui-url'] = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
-      }
-    }
-    delete newConfig['global-client-fingerprint'];
-
-    for (const key of Object.keys(newConfig)) {
-      if (key.startsWith('cfw-') || key.startsWith('clash-')) {
-        delete newConfig[key];
-      }
-    }
-  } else {
-    // 安全兜底还原模式：未开启清洗时仅清理 tun 与会导致客户端报错的专有 UI 杂项，其余原样保留
-    if (!newConfig['mixed-port'] && !newConfig['port']) {
-      newConfig['mixed-port'] = 7890;
-    }
-    delete newConfig['tun'];
-    delete newConfig['clash-for-android'];
-    if (!ALLOW_REMOTE_CONTROLLER) {
-      delete newConfig['external-ui'];
-      delete newConfig['external-ui-url'];
-    }
-    for (const key of Object.keys(newConfig)) {
-      if (key.startsWith('cfw-')) {
-        delete newConfig[key];
-      }
-    }
+  // 诊断日志
+  if (typeof console !== 'undefined' && typeof console.log === 'function') {
+    console.log(
+      `[覆写] 节点 ${rawProxies.length} → ${proxies.length}` +
+        `｜过滤 ${stats.dropped}｜改名 ${stats.renamed}` +
+        `｜dialer 修正 ${stats.dialerFixed}｜provider ${providerNames.length}`,
+    );
   }
 
-  // 控制器安全：显式开放远程控制却没设密码时，仍收敛到回环——没有密码的控制器等于把面板裸奔在局域网
-  const controller = newConfig['external-controller'];
-  if (ALLOW_REMOTE_CONTROLLER && !newConfig['secret'] && typeof controller === 'string' && controller.length > 0) {
-    const portMatch = controller.match(/:(\d+)$/);
-    const isLoopback = /^(?:127\.0\.0\.1|localhost|\[::1\]):/i.test(controller);
-    if (!isLoopback) {
-      newConfig['external-controller'] = `127.0.0.1:${portMatch ? portMatch[1] : '9090'}`;
-    }
-  }
-
-  // 拔除 provider 健康检查，并过滤强特征信息节点（复制后再改，不动原始对象）
-  if (newConfig['proxy-providers']) {
-    if (!isPlainObject(newConfig['proxy-providers'])) {
-      // 非对象形态（字符串/数组）的 proxy-providers 是废数据，直接剔除，
-      // 否则会被逐字符展开成一批不存在的 provider，内核直接拒绝整份配置
-      delete newConfig['proxy-providers'];
-    } else {
-      const providers = {};
-      for (const [key, provider] of Object.entries(newConfig['proxy-providers'])) {
-        const { 'health-check': _healthCheck, ...rest } = provider || {};
-        const existing = typeof rest['exclude-filter'] === 'string' ? rest['exclude-filter'].trim() : '';
-        if (!existing || !existing.includes(PROVIDER_INFO_EXCLUDE_FILTER)) {
-          // 用 | 连接而非反引号分段：Mihomo v1.19.34 源码两种写法都支持（按 ` 逐段编译），
-          // 但按单条正则编译的内核会把反引号当字面量；新增段自带 scoped (?i:...)，
-          // 用户原有片段保持大小写敏感，原有反引号分段拆开各自包组，保持「任一段命中即排除」语义。
-          const segments = existing
-            ? existing.split('`').map((item) => item.trim()).filter(Boolean)
-            : [];
-          rest['exclude-filter'] = [...segments.map((item) => `(?:${item})`), PROVIDER_INFO_EXCLUDE_FILTER].join('|');
-        }
-        providers[key] = rest;
-      }
-      newConfig['proxy-providers'] = providers;
-    }
-  }
-
-  return newConfig;
+  return out;
 }
