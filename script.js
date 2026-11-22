@@ -134,7 +134,7 @@ function stripDnsSuffix(dns) {
   const prefix = str.slice(0, hashIndex).trim();
   const policy = str.slice(hashIndex + 1).trim().split('&')[0];
   if (/^(direct|直连)$/i.test(policy)) return `${prefix}#DIRECT`;
-  if (policy === GROUP_NAME) return `${prefix}#${GROUP_NAME}`;
+  // 组名后缀不保留：本函数只清洗节点域名解析条目，经策略组出口解析会启动死锁
   return prefix;
 }
 
@@ -345,7 +345,16 @@ function isCommonDns(dns) {
   if (!raw || /^(?:system|dhcp|rcode)(?::|$)/i.test(raw)) return true;
   if (COMMON_DNS_IPS.has(raw)) return true;
   const host = extractDnsHost(dns);
-  return host === null ? COMMON_DNS_IPS.has(raw.replace(/:\d+$/, '')) : COMMON_DNS_IPS.has(host) || COMMON_DNS_REGEX.test(host);
+  if (host !== null) return COMMON_DNS_IPS.has(host) || COMMON_DNS_REGEX.test(host);
+  // 纯 IP 主机走 extractDnsHost 拿不到域名，这里按同一套归一化（去协议/路径/方括号/端口）后查 IP 表
+  let bare = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/?]/)[0];
+  if (bare.startsWith('[')) {
+    const closing = bare.indexOf(']');
+    if (closing >= 0) bare = bare.slice(1, closing);
+  } else if (/^[^:]+:\d+$/.test(bare)) {
+    bare = bare.replace(/:\d+$/, '');
+  }
+  return COMMON_DNS_IPS.has(bare);
 }
 
 // fake-ip-filter 条目校验：规则语法、空标签、空白会让内核拒收，不能继承
