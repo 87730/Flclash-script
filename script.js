@@ -152,7 +152,7 @@ const INFO_STRONG =
 
 // 弱信息词：无节点线索时才参与判定
 const INFO_WEAK =
-  /群组|返利|循环|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|地址|频道|电报|无法|说明|使用|提示|访问|支持|教程|关注|更新|作者|加入|超时|收藏|优惠|福利|邀请|好友|失联|选择|剩余|公益|发布|DIZTNA|通路|登录|禁止|定时|渠道|牢记|永久|余额|阁下|本站|刷新|导航|建议|重置|以下|过滤|免费|试用|应急|⚠️|@|t\.me\/|\bexpire\b|\bhttps?:\/\/|\bwww\.|\btraffic\b/iu;
+  /群组|返利|循环|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|地址|频道|电报|无法|说明|使用|提示|访问|支持|教程|关注|更新|作者|加入|超时|收藏|优惠|福利|邀请|好友|失联|选择|剩余|公益|发布|DIZTNA|通路|登录|禁止|定时|渠道|牢记|永久|余额|阁下|本站|刷新|导航|建议|重置|以下|过滤|免费|试用|应急|⚠️|(?:^|\s)@|t\.me\/|\bexpire\b|\bhttps?:\/\/|\bwww\.|\btraffic\b/iu;
 
 // 裸域名样式（如「官网 example.com」）
 const DOMAIN_LIKE =
@@ -272,8 +272,8 @@ function processProxies(rawProxies) {
   for (const proxy of kept) {
     const target = proxy['dialer-proxy'];
     if (typeof target !== 'string' || target === '') continue;
-    // 策略组名同样是合法的 dialer 目标（内核接受），不摘
-    if (finalNames.has(target) || RESERVED_NAMES.has(target) || target === GROUP_NAME) continue;
+    // 指向策略组必然自环（组内含全部内联节点、含其自身），按悬空引用处理
+    if (finalNames.has(target) || RESERVED_NAMES.has(target)) continue;
     if (renameMap.has(target)) proxy['dialer-proxy'] = renameMap.get(target);
     else delete proxy['dialer-proxy'];
     stats.dialerFixed++;
@@ -312,14 +312,14 @@ function processProxies(rawProxies) {
       if (proxy[key] === null || proxy[key] === undefined) delete proxy[key];
     }
     const type = String(proxy.type ?? '').toLowerCase();
+    // 可选：REALITY 补 ML-KEM（与指纹相互独立，自带指纹的节点同样要补）
+    if (OPTIONS.realityMlKem768 && isPlainObject(proxy['reality-opts']) && proxy['reality-opts']['support-x25519mlkem768'] === undefined) {
+      proxy['reality-opts'] = { ...proxy['reality-opts'], 'support-x25519mlkem768': true };
+    }
     if (!FINGERPRINT_TYPES.has(type) || proxy['client-fingerprint']) continue;
     // trojan/anytls 默认即 TLS；其余看 tls 标志或 reality-opts
     if (type === 'trojan' || type === 'anytls' || proxy.tls || proxy['reality-opts']) {
       proxy['client-fingerprint'] = 'chrome';
-    }
-    // 可选：REALITY 补 ML-KEM
-    if (OPTIONS.realityMlKem768 && isPlainObject(proxy['reality-opts']) && proxy['reality-opts']['support-x25519mlkem768'] === undefined) {
-      proxy['reality-opts'] = { ...proxy['reality-opts'], 'support-x25519mlkem768': true };
     }
   }
 
@@ -661,7 +661,7 @@ function convergeController(out) {
 }
 
 // 删除与客户端职责重叠的键，避免同一键在订阅与客户端设置两处双写冲突
-function adaptForClient(out, src) {
+function adaptForClient(out) {
   if (!OPTIONS.cleanup) {
     // 保底模式：只清掉必然引发客户端报错/冲突的项，其余保留订阅原值
     if (!out['mixed-port'] && !out.port) out['mixed-port'] = 7890;
@@ -773,7 +773,7 @@ function main(config) {
   else delete out['proxy-providers'];
 
   // 适配层
-  adaptForClient(out, config);
+  adaptForClient(out);
 
   // 诊断日志
   if (typeof console !== 'undefined' && typeof console.log === 'function') {
