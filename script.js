@@ -38,8 +38,31 @@ const PROXY_SERVER_DNS = ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns
 const DIRECT_DNS = ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'];
 // 国内域名默认解析（强制直连出口）
 const CN_DNS = DIRECT_DNS.map((dns) => `${dns}#DIRECT`);
-// 国外域名默认解析（经策略组出口）
-const FOREIGN_DNS = [`https://8.8.8.8/dns-query#${GROUP_NAME}`, `https://1.1.1.1/dns-query#${GROUP_NAME}`];
+// 国外域名默认解析（经策略组出口）；只留一个主力 DoH，查询量减半
+const FOREIGN_DNS = [`https://1.1.1.1/dns-query#${GROUP_NAME}`];
+
+// 路由器管理域名：成套覆盖主流品牌，走 system 解析（只有路由器自己的 DNS 才认识
+// 它们、返回内网地址；走公网 DoH 拿到的是公网 IP，管理页照样打不开）
+// 其中 router.asus.com / linksyssmartwifi.com 上游过滤表已有，这里列出是为了解析策略一并覆盖
+// 华为用 mediarouter.home（部分型号）；纯 IP 管理的品牌（如中兴）不用列；.local 由内网规则集兜底
+const ROUTER_ADMIN_DOMAINS = [
+  'miwifi.com', // 小米 / 红米
+  'tplogin.cn', // 普联 TP-Link
+  'tplinkwifi.net', // 普联 TP-Link
+  'melogin.cn', // 水星 Mercury
+  'mediarouter.home', // 华为 Huawei
+  'routerlogin.net', // 网件 Netgear
+  'routerlogin.com', // 网件 Netgear
+  'leike.cc', // 磊科 Netcore
+  'falogin.cn', // 迅捷 FAST
+  'tendawifi.com', // 腾达 Tenda
+  'luyou.360.cn', // 360
+  'p.to', // 斐讯 Phicomm
+  'router.asus.com', // 华硕 ASUS
+  'linksyssmartwifi.com', // 领势 Linksys
+  'router.ctc', // 电信网关
+  'wifi.cmcc', // 移动网关
+];
 
 // 规则集（mrs 仅支持 domain/ipcidr behavior）
 const RULE_SET_BASE = 'https://fastly.jsdelivr.net/gh/appshubcc/bett-rules@meta/geo';
@@ -143,8 +166,11 @@ const NODE_HINT =
   /香港|台湾|台北|日本|新加坡|美国|韩国|英国|德国|法国|加拿大|澳大利亚|印度|俄罗斯|土耳其|越南|泰国|马来|菲律宾|印尼|荷兰|瑞典|瑞士|意大利|西班牙|波兰|乌克兰|迪拜|阿联酋|以色列|巴西|南非|阿根廷|澳门|\b(?:HK|TW|JP|SG|US|KR|UK|DE|FR|CA|AU|IN|RU|TR|VN|TH|MY|PH|ID|AR|NL|SE|CH|IT|ES|PL|UA|AE|IL|BR|ZA|CN2|GIA|BGP|IEPL|IPLC|H2|VLESS|VMess|Trojan|SS|SSR|TUIC|AnyTLS|Reality|gRPC|WS|TLS|Hysteria2?)\b|\d+(?:\.\d+)?\s*[xX倍]/i;
 
 // 硬信息词：订阅状态通知，带地区相也判信息节点
+// 中文词 + 英文结构化格式：关键词后跟冒号（如 Traffic: / Expire:）、
+// “容量 | 容量”对照格式（如 8.1 GB | 20 GB）、容量与关键词相邻（如 8.1 GB Used / Traffic 8.1GB）
+// 不带冒号、不带容量格式的英文泛词（如 HK Unlimited Traffic）一律按真节点处理，不进硬词
 const INFO_HARD =
-  /剩余流量|套餐到期|距离下次|下次重置|到期时间|已用流量|\b(?:expire|expired|traffic|used|total)\b/i;
+  /剩余流量|套餐到期|距离下次|下次重置|到期时间|已用流量|\b(?:expire|expired|traffic|used|total)\s*[:：]|\b(?:expire|expired|traffic|used|total)\s+\d+(?:\.\d+)?\s*[KMGT]?B\b|\b\d+(?:\.\d+)?\s*[KMGT]?B\b\s+(?:expire|expired|traffic|used|total)\b|\b\d+(?:\.\d+)?\s*[KMGT]?B\s*(?:\||\/)\s*\d+(?:\.\d+)?\s*[KMGT]?B\b/i;
 
 // 强信息词：无地区相时命中即判信息节点
 const INFO_STRONG =
@@ -152,7 +178,7 @@ const INFO_STRONG =
 
 // 弱信息词：无节点线索时才参与判定
 const INFO_WEAK =
-  /群组|返利|循环|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|地址|频道|电报|无法|说明|使用|提示|访问|支持|教程|关注|更新|作者|加入|超时|收藏|优惠|福利|邀请|好友|失联|选择|剩余|公益|发布|DIZTNA|通路|登录|禁止|定时|渠道|牢记|永久|余额|阁下|本站|刷新|导航|建议|重置|以下|过滤|免费|试用|应急|⚠️|(?:^|\s)@|t\.me\/|\bexpire\b|\bhttps?:\/\/|\bwww\.|\btraffic\b/iu;
+  /群组|返利|循环|客服|网站|网址|获取|订阅|流量|到期|机场|下次|版本|官址|备用|过期|已用|联系|邮箱|工单|贩卖|通知|倒卖|防止|地址|频道|电报|无法|说明|使用|提示|访问|支持|教程|关注|更新|作者|加入|超时|收藏|优惠|福利|邀请|好友|失联|选择|剩余|公益|发布|DIZTNA|通路|登录|禁止|定时|渠道|牢记|永久|余额|阁下|本站|刷新|导航|建议|重置|以下|过滤|免费|试用|应急|⚠️|(?:^|\s)@|t\.me\/|\bhttps?:\/\/|\bwww\./iu;
 
 // 裸域名样式（如「官网 example.com」）
 const DOMAIN_LIKE =
@@ -161,7 +187,8 @@ const DOMAIN_LIKE =
 const HAS_CJK = /[\u4e00-\u9fff]/;
 
 // 不可见字符会让关键词正则失配，名称匹配前一律剥掉（只影响判定，不改原名）
-const INVISIBLE_CHARS = /[\u00AD\u180E\u200B-\u200D\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u115F\u1160\u3164\uFFA0]/g;
+// 注意：\u200C（ZWNJ）与 \u200D（ZWJ）参与 emoji 连字，剥掉会改变字形，刻意保留
+const INVISIBLE_CHARS = /[\u00AD\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u115F\u1160\u3164\uFFA0]/g;
 
 function toMatchableName(name) {
   return typeof name === 'string' ? name.replace(INVISIBLE_CHARS, '') : '';
@@ -182,6 +209,8 @@ function isInfoNode(name) {
 }
 
 // provider 节点脚本侧不可见，用硬+强信息词生成 exclude-filter；(?i:...) 只作用本段
+// 英文结构化格式（关键词+冒号、容量格式）已在 INFO_HARD 里，要求冒号或容量数字才命中，
+// 不会误伤带地区名的真节点；裸英文泛词不进过滤器，provider 里漏网的只是多显示，不影响分流
 const PROVIDER_INFO_EXCLUDE_FILTER = `(?i:${INFO_HARD.source}|${INFO_STRONG.source})`;
 
 // 内置出站名：节点同名会让内核 duplicate name 拒收整份配置
@@ -444,13 +473,16 @@ function applyHostsToProxies(proxies, hosts) {
     .sort((a, b) => specificity(b[0]) - specificity(a[0]));
   if (entries.length === 0) return proxies;
 
+  // hosts 键可能大小写混杂，建小写索引查表（值本身保持原样）
+  const hostsByLowerKey = new Map(Object.entries(hosts).map(([k, v]) => [k.toLowerCase(), v]));
+
   // hosts 值可以指向另一个 hosts 键（链式映射），递归解到最终目标，环则放弃
   const resolveTarget = (pattern, value, stack = []) => {
     if (stack.includes(pattern)) return null;
     let target = Array.isArray(value) ? value.find((v) => typeof v === 'string' && v.length > 0) : value;
     if (typeof target !== 'string' || target.length === 0) return null;
-    if (hosts[target] && !isIpAddress(target)) {
-      return resolveTarget(target, hosts[target], [...stack, pattern]);
+    if (hostsByLowerKey.has(target.toLowerCase()) && !isIpAddress(target)) {
+      return resolveTarget(target, hostsByLowerKey.get(target.toLowerCase()), [...stack, pattern]);
     }
     return target;
   };
@@ -595,6 +627,8 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
         'time.*.com',
         'time.*.apple.com',
         '+.pool.ntp.org',
+        // 路由器管理域名不走假 IP（要拿真地址才能进内网；解析走 system，见 nameserver-policy）
+        ...ROUTER_ADMIN_DOMAINS.map((domain) => `+.${domain}`),
         ...inheritedFilter,
       ]),
     ],
@@ -615,6 +649,8 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
       'time.*.com': CN_DNS,
       'time.*.apple.com': CN_DNS,
       '+.pool.ntp.org': CN_DNS,
+      // 路由器管理域名走 system 解析（只有路由器自己的 DNS 才返回内网地址）
+      ...Object.fromEntries(ROUTER_ADMIN_DOMAINS.map((domain) => [`+.${domain}`, 'system'])),
     },
     'direct-nameserver': DIRECT_DNS,
     'direct-nameserver-follow-policy': true,
@@ -646,13 +682,16 @@ function buildRules() {
     'IP-CIDR,198.18.0.0/30,REJECT,no-resolve',
     'AND,((DST-PORT,123),(NETWORK,udp)),DIRECT',
     'RULE-SET,private,DIRECT',
-    'RULE-SET,private_ip,DIRECT',
+    'RULE-SET,private_ip,DIRECT,no-resolve',
     'DST-PORT,853,REJECT',
     'RULE-SET,apple_cn,DIRECT',
     'RULE-SET,microsoft_cn,DIRECT',
     'RULE-SET,steam_cn,DIRECT',
-    'RULE-SET,ads,REJECT',
+    'RULE-SET,ads,REJECT-DROP',
     'RULE-SET,cn,DIRECT',
+    // 解析一次：让 private_ip 与后面的 cn_ip 共用这次解析结果（放 cn_ip 前面是关键；
+    // 放后面则 cn_ip 在 Fake-IP 下拿不到真实 IP，国内小站会跌进 MATCH 走代理）
+    'RULE-SET,private_ip,DIRECT',
     'RULE-SET,cn_ip,DIRECT,no-resolve',
     // QUIC 拦截自包含：NOT 排除国内域名/IP 规则集，不依赖规则顺序
     'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,cn),(RULE-SET,cn_ip,no-resolve)))))),REJECT',
@@ -662,7 +701,7 @@ function buildRules() {
 
 // 开放远程控制却没设密码时把公网控制器收敛到回环（安全底线，两种模式都执行）
 function convergeController(out) {
-  if (out.secret) return;
+  if (String(out.secret ?? '').trim()) return;
   // 无密码时公网控制器（含 TLS）一律收敛回环，端口保留
   for (const key of ['external-controller', 'external-controller-tls']) {
     const controller = out[key];

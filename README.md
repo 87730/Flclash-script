@@ -22,8 +22,11 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
 - **单策略组**：只保留「节点选择」手动分组，不生成多余卡片，不引入自动测速。
 - **白名单分流**：内网、苹果、微软、Steam 与国内规则集直连，`cn_ip` 兜底，其余流量走代理；国内域名与 IP 已前置直连，其余国外 QUIC（UDP 443）拦截，回退 TCP。
 - **广告拦截**：使用 `category-ads-all` 规则集，置于国内规则之前。
-- **DNS 加固**：Fake-IP 池（`198.18.0.1/15`、`2001:2::1/48`）+ `respect-rules`；海外域名走 Google/Cloudflare DoH（经节点选择），国内与 DIRECT 域名走阿里/腾讯 DoH，节点域名由阿里/腾讯 DoH 兜底；内网私有域名走 `system`。
+- **DNS 加固**：Fake-IP 池（`198.18.0.1/15`、`2001:2::1/48`）+ `respect-rules`；海外域名走 Cloudflare DoH（经节点选择），国内与 DIRECT 域名走阿里/腾讯 DoH，节点域名由阿里/腾讯 DoH 兜底；内网私有域名走 `system`。
 - **节点处理**：过滤订阅信息节点（流量、到期、官网等），重名自动编号；Trojan/VMess/VLESS/AnyTLS 缺指纹时补 `chrome`（已有指纹不覆盖）；支持专线私有 DNS 与 Hosts 继承改写。
+- **PCDN 屏蔽**：`EXTRA_HOSTS` 把 B 站等 PCDN 域名指向 `0.0.0.0`，防手机被当作上传节点；`services.googleapis.cn` 别名映射到 `services.googleapis.com`。
+- **路由器管理页直通**：主流品牌管理域名（小米、普联、水星、华为、网件、华硕、领势、腾达、电信、移动等 16 个）不走假 IP 且走 `system` 解析，局域网内直接打开管理页；不在局域网时管理页同样打不开（与原来一样），区别是解析走运营商明文 DNS，不再经过代理的 DoH。
+- **嗅探交还客户端**：覆写会删订阅的 `sniffer` 配置，需客户端自己开启嗅探，否则纯 IP 流量无法按域名分流。
 - **安全清理**：移除 `bind-address`、`allow-lan`、`interface-name` 等硬编码；订阅里的 `secret` / `external-controller` / `external-ui` 默认删除，控制权交还客户端（远程管理可在脚本顶部 OPTIONS 开 `allowRemoteController`）；清理 `global-client-fingerprint` 等旧版残留字段。
 - **偏好保底**：仅在未设置时补 `mixed-port: 7890`、`mode: rule`、`log-level: warning`，不覆盖客户端已有设置。
 - **轻量规则集**：使用 `bett-rules` 的 `.mrs` 二进制规则集，经 jsDelivr 分发。
@@ -36,16 +39,17 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
   1. IP-CIDR,198.18.0.0/30,REJECT,no-resolve      - TUN 保留网段兜底
   2. AND,((DST-PORT,123),(NETWORK,udp)),DIRECT    - NTP 对时直连
   3. RULE-SET,private,DIRECT                      - 内网域名直连
-  4. RULE-SET,private_ip,DIRECT                   - 内网 IP 直连
-  5. DST-PORT,853,REJECT                          - 拦截 DoT（排在内网规则之后，不误伤内网 DoT）
+  4. RULE-SET,private_ip,DIRECT,no-resolve         - 内网 IP 直连（已有真实 IP 时直接判，不解析）
+  5. DST-PORT,853,REJECT                          - 拦截 DoT（排在内网规则之后，不误伤内网 DoT；注意：也会拦系统“私人 DNS”如 dns.alidns.com:853 和自建公网 DoT）
   6. RULE-SET,apple_cn,DIRECT                     - 苹果服务直连
   7. RULE-SET,microsoft_cn,DIRECT                 - 微软服务直连
   8. RULE-SET,steam_cn,DIRECT                     - Steam 下载直连
-  9. RULE-SET,ads,REJECT                          - 广告拦截
+  9. RULE-SET,ads,REJECT-DROP                     - 广告拦截（静默丢弃，压住重试）
   10. RULE-SET,cn,DIRECT                          - 国内域名直连
-  11. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
-  12. blockForeignQuic (AND UDP 443 + NOT 国内规则集),REJECT - 拦截国外 QUIC，回退 TCP
-  13. MATCH,节点选择                              - 其余流量走代理
+  11. RULE-SET,private_ip,DIRECT                   - 内网 IP 兜底（解析一次，与 cn_ip 共用结果）
+  12. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
+  13. blockForeignQuic (AND UDP 443 + NOT 国内规则集),REJECT - 拦截国外 QUIC，回退 TCP
+  14. MATCH,节点选择                              - 其余流量走代理
 ```
 
 ---
