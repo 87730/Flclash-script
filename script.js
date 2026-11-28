@@ -675,6 +675,21 @@ function buildGroups(proxyNames, providerNames) {
 }
 
 // 规则链自上而下匹配；自定义规则置于全部内置规则之前
+function buildSniffer() {
+  return {
+    enable: true,
+    'force-dns-mapping': true,
+    'parse-pure-ip': true,
+    'override-destination': true,
+    sniff: {
+      HTTP: { ports: ['80', '8080-8880'], 'override-destination': true },
+      TLS: { ports: ['443', '8443'] },
+      QUIC: { ports: ['443', '8443'] },
+    },
+    'skip-domain': ['Mijia Cloud', '+.push.apple.com'],
+  };
+}
+
 function buildRules() {
   return [
     ...toStringList(CUSTOM_RULES),
@@ -761,9 +776,9 @@ function adaptForClient(out) {
     convergeController(out);
   }
 
-  // 内核行为开关：由客户端/内核自身管理，订阅写死只会冲突
+  // 内核行为开关：除嗅探外由客户端/内核自身管理，订阅写死只会冲突
+  // （嗅探由脚本开启，见 buildSniffer）
   delete out.tun;
-  delete out.sniffer;
   delete out.experimental;
   delete out.ebpf;
   delete out['find-process-mode'];
@@ -822,6 +837,7 @@ function main(config) {
     'proxy-groups': buildGroups(proxies.map((p) => p.name), providerNames),
     'rule-providers': RULE_PROVIDERS,
     rules: buildRules(),
+    sniffer: buildSniffer(),
   };
   if (!out.mode) out.mode = 'rule';
   if (!out['log-level']) out['log-level'] = 'warning';

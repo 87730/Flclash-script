@@ -26,7 +26,7 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
 - **节点处理**：过滤订阅信息节点（流量、到期、官网等），重名自动编号；Trojan/VMess/VLESS/AnyTLS 缺指纹时补 `chrome`（已有指纹不覆盖）；支持专线私有 DNS 与 Hosts 继承改写。
 - **PCDN 屏蔽**：`EXTRA_HOSTS` 把 B 站等 PCDN 域名指向 `0.0.0.0`，防手机被当作上传节点；`services.googleapis.cn` 别名映射到 `services.googleapis.com`。
 - **路由器管理页直通**：主流品牌管理域名（小米、普联、水星、华为、网件、华硕、领势、腾达、电信、移动等 16 个）不走假 IP 且走 `system` 解析，局域网内直接打开管理页；不在局域网时管理页同样打不开（与原来一样），区别是解析走运营商明文 DNS，不再经过代理的 DoH。
-- **嗅探交还客户端**：覆写会删订阅的 `sniffer` 配置，需客户端自己开启嗅探，否则纯 IP 流量无法按域名分流。
+- **嗅探由脚本开启**：覆写写入 `sniffer` 配置（HTTP/TLS/QUIC，跳过苹果推送与米家），纯 IP 流量按嗅探到的域名分流；客户端如手动勾过嗅探开关，以客户端为准。
 - **安全清理**：移除 `bind-address`、`allow-lan`、`interface-name` 等硬编码；订阅里的 `secret` / `external-controller` / `external-ui` 默认删除，控制权交还客户端（远程管理可在脚本顶部 OPTIONS 开 `allowRemoteController`）；清理 `global-client-fingerprint` 等旧版残留字段。
 - **偏好保底**：仅在未设置时补 `mixed-port: 7890`、`mode: rule`、`log-level: warning`，不覆盖客户端已有设置。
 - **轻量规则集**：使用 `bett-rules` 的 `.mrs` 二进制规则集，经 jsDelivr 分发。
