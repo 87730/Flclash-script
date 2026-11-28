@@ -22,11 +22,11 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
 - **单策略组**：只保留「节点选择」手动分组，不生成多余卡片，不引入自动测速。
 - **白名单分流**：内网、苹果、微软、Steam 与国内规则集直连，`cn_ip` 兜底，其余流量走代理；国内域名与 IP 已前置直连，其余国外 QUIC（UDP 443）拦截，回退 TCP。
 - **广告拦截**：使用 `category-ads-all` 规则集，置于国内规则之前。
-- **DNS 加固**：Fake-IP 池（`198.18.0.1/15`、`2001:2::1/48`）+ `respect-rules`；海外域名走 Cloudflare DoH（经节点选择），国内与 DIRECT 域名走阿里/腾讯 DoH，节点域名由阿里/腾讯 DoH 兜底；内网私有域名走 `system`。
+- **DNS 加固**：Fake-IP 池（`198.18.0.1/15`、`2001:2::1/48`）+ `respect-rules`；海外域名走 Cloudflare DoH（经节点选择），国内与 DIRECT 域名走阿里/腾讯 DoH，节点域名由阿里/腾讯 DoH 兜底；内网私有域名走 `system`。保持关闭客户端的“附加系统 DNS”（`appendSystemDns`），开了会把运营商 DNS 混进海外解析。
 - **节点处理**：过滤订阅信息节点（流量、到期、官网等），重名自动编号；Trojan/VMess/VLESS/AnyTLS 缺指纹时补 `chrome`（已有指纹不覆盖）；支持专线私有 DNS 与 Hosts 继承改写。
 - **PCDN 屏蔽**：`EXTRA_HOSTS` 把 B 站等 PCDN 域名指向 `0.0.0.0`，防手机被当作上传节点；`services.googleapis.cn` 别名映射到 `services.googleapis.com`。
 - **路由器管理页直通**：主流品牌管理域名（小米、普联、水星、华为、网件、华硕、领势、腾达、电信、移动等 16 个）不走假 IP 且走 `system` 解析，局域网内直接打开管理页；不在局域网时管理页同样打不开（与原来一样），区别是解析走运营商明文 DNS，不再经过代理的 DoH。
-- **嗅探由脚本开启**：覆写写入 `sniffer` 配置（HTTP/TLS/QUIC，跳过苹果推送与米家），纯 IP 流量按嗅探到的域名分流；客户端如手动勾过嗅探开关，以客户端为准。
+- **嗅探由脚本开启**：覆写写入 `sniffer` 配置（HTTP/TLS/QUIC，跳过苹果推送与米家），纯 IP 流量按嗅探到的域名分流；FlClash 0.95 普通订阅没有嗅探开关，由脚本全权开启（仅自定义配置才有嗅探覆写）。
 - **安全清理**：移除 `bind-address`、`allow-lan`、`interface-name` 等硬编码；订阅里的 `secret` / `external-controller` / `external-ui` 默认删除，控制权交还客户端（远程管理可在脚本顶部 OPTIONS 开 `allowRemoteController`）；清理 `global-client-fingerprint` 等旧版残留字段。
 - **偏好保底**：仅在未设置时补 `mixed-port: 7890`、`mode: rule`、`log-level: warning`，不覆盖客户端已有设置。
 - **轻量规则集**：使用 `bett-rules` 的 `.mrs` 二进制规则集，经 jsDelivr 分发。

@@ -729,11 +729,21 @@ function convergeController(out) {
 
 // 删除与客户端职责重叠的键，避免同一键在订阅与客户端设置两处双写冲突
 function adaptForClient(out) {
+  // 废弃与旧客户端键：两个模式都清理（mihomo 打 ERROR、Concord 报 unknown_key）
+  // 全局指纹键已被内核移除，指纹逐节点补
+  delete out['global-client-fingerprint'];
+  delete out.ebpf;
+  delete out['url-rewrite'];
+  delete out.script;
+  delete out['clash-for-android'];
+  for (const key of Object.keys(out)) {
+    if (key.startsWith('cfw-') || key.startsWith('clash-')) delete out[key];
+  }
+
   if (!OPTIONS.cleanup) {
     // 保底模式：只清掉必然引发客户端报错/冲突的项，其余保留订阅原值
     if (!out['mixed-port'] && !out.port) out['mixed-port'] = 7890;
     delete out.tun;
-    delete out['clash-for-android'];
     if (!OPTIONS.allowRemoteController) {
       // 远程关即无控制器：与清理模式一致，订阅自带的公网控制器不保留（安全底线不因保底模式豁免）
       delete out.secret;
@@ -744,7 +754,6 @@ function adaptForClient(out) {
     } else {
       convergeController(out);
     }
-    for (const key of Object.keys(out)) if (key.startsWith('cfw-')) delete out[key];
     return;
   }
 
@@ -780,20 +789,9 @@ function adaptForClient(out) {
   // （嗅探由脚本开启，见 buildSniffer）
   delete out.tun;
   delete out.experimental;
-  delete out.ebpf;
   delete out['find-process-mode'];
   delete out['geodata-mode'];
   delete out['geox-url'];
-  // 全局指纹键已被内核移除，指纹逐节点补
-  delete out['global-client-fingerprint'];
-
-  // 历史客户端残留键
-  delete out['url-rewrite'];
-  delete out.script;
-  delete out['clash-for-android'];
-  for (const key of Object.keys(out)) {
-    if (key.startsWith('cfw-') || key.startsWith('clash-')) delete out[key];
-  }
 }
 
 function main(config) {
