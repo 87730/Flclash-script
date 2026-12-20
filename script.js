@@ -567,13 +567,20 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
     srcMode === undefined || (typeof srcMode === 'string' && srcMode.trim().toLowerCase() === 'blacklist');
   const inheritedFilter = canInherit ? toStringList(src['fake-ip-filter']).filter(isValidFakeIpPattern) : [];
 
-  // hosts 全量保留订阅条目，只跳过值不合规的（数字/对象/空数组会让内核拒收）
+  // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组，以及多项里混有非 IP 的
+  // （内核只认「单个域名别名」或「全是 IP 的列表」，否则整份配置被拒）
   const hosts = { ...EXTRA_HOSTS };
   if (isPlainObject(config.hosts)) {
     for (const [pattern, value] of Object.entries(config.hosts)) {
       const list = toStringList(value);
       if (list.length === 0) continue;
-      hosts[pattern] = Array.isArray(value) ? list : list[0];
+      if (list.length === 1) {
+        hosts[pattern] = Array.isArray(value) ? list : list[0];
+        continue;
+      }
+      // IPv6 按字符集判，避免把 host:port 之类误当 IP
+      const ips = list.filter((v) => isIpAddress(v) && (!v.includes(':') || /^[0-9a-f:.]+$/i.test(v)));
+      if (ips.length === list.length) hosts[pattern] = ips;
     }
   }
 
@@ -669,7 +676,8 @@ function buildGroups(proxyNames, providerNames) {
     icon: 'https://fastly.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color/Proxy.png',
   };
   if (proxyNames.length > 0) group.proxies = proxyNames;
-  else if (providerNames.length === 0) group.proxies = ['DIRECT']; // 全空兜底，保证组可引用
+  // 全空兜底：保证组可引用，且宁可断网也不静默直连（显式 proxies 时内核不走 empty-fallback）
+  else if (providerNames.length === 0) group.proxies = ['REJECT'];
   if (providerNames.length > 0) group.use = providerNames;
   return [group];
 }
@@ -703,6 +711,8 @@ function buildRules() {
     'RULE-SET,microsoft_cn,DIRECT',
     'RULE-SET,steam_cn,DIRECT',
     'RULE-SET,ads,REJECT-DROP',
+    // googleapis.cn 在国内直连不通（cn 规则集含 +.cn），须排在 cn 之前走代理
+    `DOMAIN-SUFFIX,googleapis.cn,${GROUP_NAME}`,
     'RULE-SET,cn,DIRECT',
     // 解析一次：让 private_ip 与后面的 cn_ip 共用这次解析结果（放 cn_ip 前面是关键；
     // 放后面则 cn_ip 在 Fake-IP 下拿不到真实 IP，国内小站会跌进 MATCH 走代理）
@@ -803,7 +813,9 @@ function main(config) {
   const { proxies: processed, stats } = processProxies(rawProxies);
   const providers = sanitizeProviders(config['proxy-providers']);
   const providerNames = Object.keys(providers);
-  const hasUsableProxy = processed.length > 0 || providerNames.length > 0;
+  // file 类 provider 不算可用出口：FlClash 会把 path 改写到自己的目录，订阅里的本地文件不在那里
+  const hasUsableProxy =
+    processed.length > 0 || Object.values(providers).some((p) => p.type === 'http' || p.type === 'inline');
 
   const isIpv6 =
     config.ipv6 !== undefined
