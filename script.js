@@ -139,6 +139,37 @@ function extractDnsHost(dns) {
   return host && !isIpAddress(host) ? host : null;
 }
 
+const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+// 严格 IP 校验（与内核 IpAddr 解析一致）：IPv4 四段十进制；IPv6 每段 1-4 位十六进制，
+// 「::」至多一次，尾部可带合法 IPv4（占两段），总段数 8（有「::」时少于 8）
+function isStrictIp(value) {
+  if (typeof value !== 'string') return false;
+  if (IPV4_REGEX.test(value)) return true;
+  if (!value.includes(':')) return false;
+  const halves = value.split('::');
+  if (halves.length > 2) return false;
+  const groupsOf = (part) => (part === '' ? [] : part.split(':'));
+  const head = groupsOf(halves[0]);
+  const tail = halves.length === 2 ? groupsOf(halves[1]) : [];
+  const all = [...head, ...tail];
+  let count = 0;
+  for (let i = 0; i < all.length; i++) {
+    const group = all[i];
+    // IPv4 只能是整串的最后一段（「::」之后有内容时在 tail 末尾，否则在 head 末尾）
+    const isLast = i === all.length - 1 && (halves.length === 1 || tail.length > 0);
+    if (isLast && group.includes('.')) {
+      if (!IPV4_REGEX.test(group)) return false;
+      count += 2;
+    } else if (/^[0-9a-f]{1,4}$/i.test(group)) {
+      count += 1;
+    } else {
+      return false;
+    }
+  }
+  return halves.length === 2 ? count < 8 : count === 8;
+}
+
 // 是否本地/任意地址端点（机场私有 DNS 方案的特征）
 function isLocalDnsEndpoint(value) {
   if (typeof value !== 'string') return false;
@@ -578,8 +609,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
         hosts[pattern] = Array.isArray(value) ? list : list[0];
         continue;
       }
-      // IPv6 按字符集判，避免把 host:port 之类误当 IP
-      const ips = list.filter((v) => isIpAddress(v) && (!v.includes(':') || /^[0-9a-f:.]+$/i.test(v)));
+      const ips = list.filter(isStrictIp);
       if (ips.length === list.length) hosts[pattern] = ips;
     }
   }
@@ -813,9 +843,9 @@ function main(config) {
   const { proxies: processed, stats } = processProxies(rawProxies);
   const providers = sanitizeProviders(config['proxy-providers']);
   const providerNames = Object.keys(providers);
-  // file 类 provider 不算可用出口：FlClash 会把 path 改写到自己的目录，订阅里的本地文件不在那里
-  const hasUsableProxy =
-    processed.length > 0 || Object.values(providers).some((p) => p.type === 'http' || p.type === 'inline');
+  // file 类 provider 也算可用出口：在 FlClash 上文件缺失时组本身就不通，DNS 跟着失败无害；
+  // 在 Verge 等客户端文件可用时，若不算出口会导致流量走代理、海外 DNS 却走国内
+  const hasUsableProxy = processed.length > 0 || providerNames.length > 0;
 
   const isIpv6 =
     config.ipv6 !== undefined
