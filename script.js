@@ -550,6 +550,60 @@ function applyHostsToProxies(proxies, hosts) {
   });
 }
 
+// hosts 别名收尾（在 EXTRA_HOSTS 与订阅合并之后做，内置条目参与的环也能查到）：
+// 1. 单项非 IP、非 lan 的值是域名别名；去首尾点后不足两段的（如 abc:def、localhost）
+//    mihomo 会拒收整份配置，跳过
+// 2. 精确键之间的别名成环（含自环 a→a）mihomo 会拒收或运行时死循环，环内条目全部跳过；
+//    指向环的条目保留，目标没了就走正常解析
+// 键和目标统一小写、去首尾点再比较，与内核口径一致
+// 未覆盖：通配键（+. / . / *）参与的环，只按精确键建图
+function sanitizeHostAliases(hosts) {
+  const norm = (v) => String(v).trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const aliasOf = (value) => {
+    const list = Array.isArray(value) ? value : [value];
+    if (list.length !== 1 || typeof list[0] !== 'string') return null;
+    const target = list[0].trim();
+    if (target.toLowerCase() === 'lan' || isStrictIp(target)) return null;
+    return norm(target);
+  };
+  const isWildcardKey = (key) => key.startsWith('+.') || key.startsWith('.') || key.includes('*');
+
+  const result = {};
+  const edges = new Map(); // 规范化精确键 → 规范化目标
+  for (const [key, value] of Object.entries(hosts)) {
+    const target = aliasOf(value);
+    if (target !== null) {
+      if (target.split('.').filter(Boolean).length < 2) continue;
+      if (!isWildcardKey(key)) edges.set(norm(key), target);
+    }
+    result[key] = value;
+  }
+
+  // 找环：沿别名链走，回到当前路径上的节点即成环，把环上节点全部标记
+  const inCycle = new Set();
+  const state = new Map(); // 1=在当前路径上 2=已处理
+  for (const start of edges.keys()) {
+    if (state.has(start)) continue;
+    const path = [];
+    let cursor = start;
+    while (edges.has(cursor) && !state.has(cursor)) {
+      state.set(cursor, 1);
+      path.push(cursor);
+      cursor = edges.get(cursor);
+    }
+    if (state.get(cursor) === 1) {
+      for (let i = path.indexOf(cursor); i < path.length; i++) inCycle.add(path[i]);
+    }
+    for (const node of path) state.set(node, 2);
+  }
+  if (inCycle.size > 0) {
+    for (const key of Object.keys(result)) {
+      if (!isWildcardKey(key) && inCycle.has(norm(key)) && aliasOf(result[key]) !== null) delete result[key];
+    }
+  }
+  return result;
+}
+
 // 订阅 DNS 继承（字段级合并，仅限清单内字段）：
 // nameserver-policy、proxy-server-nameserver-policy、fake-ip-filter、hosts
 function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
@@ -614,7 +668,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
     }
   }
 
-  return { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts };
+  return { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts: sanitizeHostAliases(hosts) };
 }
 
 // 注：policy/follow-policy/respect-rules 都以对应的 nameserver 非空为生效前提，下方恒输出
