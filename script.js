@@ -563,7 +563,8 @@ function sanitizeHostAliases(hosts) {
     const list = Array.isArray(value) ? value : [value];
     if (list.length !== 1 || typeof list[0] !== 'string') return null;
     const target = list[0].trim();
-    if (target.toLowerCase() === 'lan' || isStrictIp(target)) return null;
+    // lan 只认小写原样（内核按字面比较），LAN 之类会被当成单段域名别名
+    if (target === 'lan' || isStrictIp(target)) return null;
     return norm(target);
   };
   const isWildcardKey = (key) => key.startsWith('+.') || key.startsWith('.') || key.includes('*');
