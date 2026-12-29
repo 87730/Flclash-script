@@ -94,33 +94,40 @@ function toStringList(value) {
 
 const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
-// 严格 IP 校验（与内核 IpAddr 解析一致）：IPv4 四段十进制；IPv6 每段 1-4 位十六进制，
-// 「::」至多一次，尾部可带合法 IPv4（占两段），总段数 8（有「::」时少于 8）
-function isStrictIp(value) {
-  if (typeof value !== 'string') return false;
-  if (IPV4_REGEX.test(value)) return true;
-  if (!value.includes(':')) return false;
+// 解析严格 IPv6 为 8 段规范化十六进制数组（小写无前导零，末尾合法 IPv4 转两段）；非 IPv6 或非法返回 null
+function parseIpv6(value) {
+  if (typeof value !== 'string' || !value.includes(':')) return null;
   const halves = value.split('::');
-  if (halves.length > 2) return false;
+  if (halves.length > 2) return null;
   const groupsOf = (part) => (part === '' ? [] : part.split(':'));
   const head = groupsOf(halves[0]);
   const tail = halves.length === 2 ? groupsOf(halves[1]) : [];
   const all = [...head, ...tail];
-  let count = 0;
+  const hexGroups = [];
   for (let i = 0; i < all.length; i++) {
     const group = all[i];
     // IPv4 只能是整串的最后一段（「::」之后有内容时在 tail 末尾，否则在 head 末尾）
     const isLast = i === all.length - 1 && (halves.length === 1 || tail.length > 0);
     if (isLast && group.includes('.')) {
-      if (!IPV4_REGEX.test(group)) return false;
-      count += 2;
+      if (!IPV4_REGEX.test(group)) return null;
+      const o = group.split('.').map(Number);
+      hexGroups.push(((o[0] << 8) | o[1]).toString(16), ((o[2] << 8) | o[3]).toString(16));
     } else if (/^[0-9a-f]{1,4}$/i.test(group)) {
-      count += 1;
+      hexGroups.push(parseInt(group, 16).toString(16));
     } else {
-      return false;
+      return null;
     }
   }
-  return halves.length === 2 ? count < 8 : count === 8;
+  const fill = 8 - hexGroups.length;
+  if (halves.length === 2 ? fill < 1 : fill !== 0) return null;
+  return halves.length === 2
+    ? [...hexGroups.slice(0, head.length), ...Array(fill).fill('0'), ...hexGroups.slice(head.length)]
+    : hexGroups;
+}
+
+// 严格 IP 校验（与内核 IpAddr 解析一致）
+function isStrictIp(value) {
+  return typeof value === 'string' && (IPV4_REGEX.test(value) || parseIpv6(value) !== null);
 }
 
 // 域名模式匹配：精确 / +.suffix（含自身）/ .suffix（仅子域）/ *（单级）
@@ -146,33 +153,9 @@ function matchDomainPattern(pattern, domains) {
 
 // IPv6 归一化（RFC 5952 小写压缩，末尾合法 IPv4 转两组十六进制）；非 IPv6 或非法写法原样返回
 function canonicalIp(ip) {
-  if (typeof ip !== 'string' || !ip.includes(':')) return ip;
-  const halves = ip.trim().toLowerCase().split('::');
-  if (halves.length > 2) return ip;
-  const groupsOf = (part) => (part === '' ? [] : part.split(':'));
-  const head = groupsOf(halves[0]);
-  const tail = halves.length === 2 ? groupsOf(halves[1]) : [];
-  const all = [...head, ...tail];
-  const hexGroups = [];
-  for (let i = 0; i < all.length; i++) {
-    const group = all[i];
-    const isLast = i === all.length - 1 && (halves.length === 1 || tail.length > 0);
-    if (isLast && group.includes('.')) {
-      if (!IPV4_REGEX.test(group)) return ip;
-      const o = group.split('.').map(Number);
-      hexGroups.push(((o[0] << 8) | o[1]).toString(16), ((o[2] << 8) | o[3]).toString(16));
-    } else if (/^[0-9a-f]{1,4}$/.test(group)) {
-      hexGroups.push(parseInt(group, 16).toString(16));
-    } else {
-      return ip;
-    }
-  }
-  const fill = 8 - hexGroups.length;
-  if (halves.length === 2 ? fill < 1 : fill !== 0) return ip;
-  const parts =
-    halves.length === 2
-      ? [...hexGroups.slice(0, head.length), ...Array(fill).fill('0'), ...hexGroups.slice(head.length)]
-      : hexGroups;
+  if (typeof ip !== 'string') return ip;
+  const parts = parseIpv6(ip.trim());
+  if (!parts) return ip;
   let bestStart = -1;
   let bestLength = 1;
   for (let i = 0; i < 8;) {
@@ -444,7 +427,7 @@ function processProxies(rawProxies) {
   for (const proxy of kept) {
     const target = proxy['dialer-proxy'];
     if (typeof target !== 'string' || target === '') continue;
-    // 指向策略组必然自环（组内含全部内联节点、含其自身），按悬空引用处理
+    // 同名节点已改名时先跟随改名；其余指向策略组（避免自环）或悬空引用按摘除处理
     if (finalNames.has(target) || BUILTIN_OUTBOUNDS.has(target)) continue;
     if (renameMap.has(target)) proxy['dialer-proxy'] = renameMap.get(target);
     else if (target === 'TAILSCALE') continue;
@@ -486,7 +469,7 @@ function processProxies(rawProxies) {
     }
     const type = String(proxy.type ?? '').toLowerCase();
     // 可选：REALITY 补 ML-KEM（与指纹相互独立，自带指纹的节点同样要补）
-    if (OPTIONS.realityMlKem768 && isPlainObject(proxy['reality-opts']) && proxy['reality-opts']['support-x25519mlkem768'] === undefined) {
+    if (OPTIONS.realityMlKem768 && isPlainObject(proxy['reality-opts']) && proxy['reality-opts']['support-x25519mlkem768'] == null) {
       proxy['reality-opts'] = { ...proxy['reality-opts'], 'support-x25519mlkem768': true };
     }
     if (!FINGERPRINT_TYPES.has(type) || proxy['client-fingerprint']) continue;
@@ -680,15 +663,17 @@ function applyHostsToProxies(proxies, hosts) {
   }
   if (exact.size === 0 && exactFallback.size === 0 && wildcard.length === 0) return proxies;
   const labelRank = (part) => (part === '' ? 1 : part === '*' ? 2 : 3);
-  wildcard.sort((a, b) => {
-    const revA = a[0].split('.').reverse();
-    const revB = b[0].split('.').reverse();
-    for (let i = 0; i < Math.min(revA.length, revB.length); i++) {
-      const diff = labelRank(revB[i]) - labelRank(revA[i]);
-      if (diff !== 0) return diff;
-    }
-    return revB.length - revA.length;
-  });
+  const sortedWildcard = wildcard
+    .map(([pattern, resolved]) => [pattern, resolved, pattern.split('.').reverse()])
+    .sort((a, b) => {
+      const revA = a[2];
+      const revB = b[2];
+      for (let i = 0; i < Math.min(revA.length, revB.length); i++) {
+        const diff = labelRank(revB[i]) - labelRank(revA[i]);
+        if (diff !== 0) return diff;
+      }
+      return revB.length - revA.length;
+    });
 
   const TLS_SNI_TYPES = new Set(['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
   return proxies.map((proxy) => {
@@ -697,7 +682,7 @@ function applyHostsToProxies(proxies, hosts) {
     const serverKey = server.trim().toLowerCase().replace(/\.+$/, '');
     let target = exact.get(serverKey) || exactFallback.get(serverKey);
     if (!target) {
-      for (const [pattern, resolved] of wildcard) {
+      for (const [pattern, resolved] of sortedWildcard) {
         if (matchDomainPattern(pattern, serverKey)) { target = resolved; break; }
       }
     }
@@ -849,6 +834,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
   };
   if (isPlainObject(config.hosts)) {
     for (const [pattern, value] of Object.entries(config.hosts)) {
+      if (!isValidDomainPattern(pattern)) continue;
       if (Array.isArray(value) && value.some((v) => typeof v !== 'string' || !v.trim())) continue;
       const list = toStringList(value);
       if (list.length === 0) continue;
@@ -1071,7 +1057,9 @@ function adaptForClient(out) {
     delete out['external-controller-pipe'];
     delete out['external-doh-server'];
     if (fillUiDefaults) {
-      if (!out['external-ui'] || isUnsafePath(out['external-ui'])) out['external-ui'] = 'ui';
+      if (typeof out['external-ui'] !== 'string' || !out['external-ui'].trim() || isUnsafePath(out['external-ui'])) {
+        out['external-ui'] = 'ui';
+      }
       if (!out['external-ui-url']) {
         out['external-ui-url'] = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
       }
@@ -1109,7 +1097,7 @@ function adaptForClient(out) {
     'tun', 'experimental', 'find-process-mode',
     'geodata-mode', 'geox-url', 'geo-auto-update', 'geo-update-interval', 'geodata-loader', 'geosite-matcher',
     'listeners', 'authentication', 'skip-auth-prefixes',
-    'lan-allowed-ips', 'lan-disallowed-ips', 'ss-config', 'vmess-config',
+    'lan-allowed-ips', 'lan-disallowed-ips', 'ss-config', 'vmess-config', 'tuic-server',
     'inbound-tfo', 'inbound-mptcp', 'disable-keep-alive',
   ]) delete out[key];
 }
@@ -1127,12 +1115,19 @@ function main(config) {
   // 在 Verge 等客户端文件可用时，若不算出口会导致流量走代理、海外 DNS 却走国内
   const hasUsableProxy = processed.length > 0 || providerNames.length > 0;
 
+  const parseBool = (v) => {
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      if (s === 'true') return true;
+      if (s === 'false') return false;
+    }
+    return null;
+  };
   const isIpv6 =
-    config.ipv6 != null
-      ? Boolean(config.ipv6)
-      : isPlainObject(config.dns) && config.dns.ipv6 != null
-        ? Boolean(config.dns.ipv6)
-        : OPTIONS.defaultIpv6;
+    parseBool(config.ipv6) ??
+    (isPlainObject(config.dns) ? parseBool(config.dns.ipv6) : null) ??
+    OPTIONS.defaultIpv6;
 
   // DNS 层（可能按 hosts 改写节点 server，以其返回的 proxies 为准）
   const { dns, hosts, proxies } = buildDns(config, processed, hasUsableProxy, isIpv6);
