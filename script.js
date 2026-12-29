@@ -173,7 +173,7 @@ function canonicalIp(ip) {
 function parseDnsEndpoint(value, allowMissingPort = false) {
   if (typeof value !== 'string') return null;
   let v = value.trim().toLowerCase().split('#', 1)[0].trim();
-  if (!v || /^(?:system|dhcp|rcode)(?::|$)/i.test(v)) return null;
+  if (!v || /^(?:system|dhcp|rcode)(?::|$)/.test(v)) return null;
   let defaultPort = allowMissingPort ? '' : '53';
   const schemeMatch = v.match(/^([a-z][a-z0-9+.-]*):\/\//);
   if (schemeMatch) {
@@ -484,7 +484,7 @@ function processProxies(rawProxies) {
 
 // 公共解析器不算机场私有 DNS，不继承（精确后缀与标签边界匹配，避免误杀含关键字的自建域名）
 const COMMON_DNS_HOST_REGEX =
-  /(?:^|[.-])(?:(?:d(?:ns|oh|ot)\.(?:pub|360)|dns\.(?:baidu|tencent|cloudflare|google|apple)|onedns\.net|ordns\.he\.net|d(?:ns|oh)\.sb|one\.one\.one\.one)(?=\.|$)|(?:alidns|dnspod|cnnic|quad101|twnic|cloudflare-dns|quad9|opendns|adguard|controld|cleanbrowsing|yandex|mullvad|comodo|nextdns)(?:[.-]|$))/i;
+  /(?:^|[.-])(?:(?:d(?:ns|oh|ot)\.(?:pub|360)|dns\.(?:baidu|tencent|cloudflare|google|apple)|onedns\.net|ordns\.he\.net|d(?:ns|oh|ot)\.sb|one\.one\.one\.one)(?=\.|$)|(?:alidns|dnspod|cnnic|quad101|twnic|cloudflare-dns|quad9|opendns|adguard|controld|cleanbrowsing|yandex|mullvad|comodo|nextdns)(?:[.-]|$))/i;
 const COMMON_DNS_IPS = new Set(
   [
     // 国内：AliDNS / DNSPod / 114 / Baidu / CNNIC / 360 / 火山 / OneDNS / 教育网 / Quad101
@@ -634,8 +634,9 @@ function applyHostsToProxies(proxies, hosts) {
     if (typeof raw !== 'string') return null;
     const target = raw.trim();
     if (!target) return null;
-    if (hostsByLowerKey.has(target.toLowerCase()) && !isStrictIp(target)) {
-      return resolveTarget(target, hostsByLowerKey.get(target.toLowerCase()), [...stack, key]);
+    const targetKey = target.toLowerCase().replace(/^\.+|\.+$/g, '');
+    if (hostsByLowerKey.has(targetKey) && !isStrictIp(target)) {
+      return resolveTarget(targetKey, hostsByLowerKey.get(targetKey), [...stack, key]);
     }
     return target;
   };
@@ -773,16 +774,56 @@ function collectNodeDomains(list) {
   );
 }
 
+// 大小写不敏感合并 hosts（新键替换旧大小写键）
+function mergeHosts(base, entries) {
+  const result = { ...base };
+  const keyByLower = new Map(Object.keys(result).map((k) => [k.toLowerCase(), k]));
+  for (const [pattern, val] of Object.entries(entries)) {
+    const prevKey = keyByLower.get(pattern.toLowerCase());
+    if (prevKey && prevKey !== pattern) delete result[prevKey];
+    keyByLower.set(pattern.toLowerCase(), pattern);
+    result[pattern] = val;
+  }
+  return result;
+}
+
+// 清洗订阅 hosts：只留合法键名与合规值（单个合法域名别名/lan 或全为 IP 的列表）
+function sanitizeSubscriptionHosts(rawHosts) {
+  if (!isPlainObject(rawHosts)) return {};
+  const valid = {};
+  for (const [pattern, value] of Object.entries(rawHosts)) {
+    if (!isValidDomainPattern(pattern)) continue;
+    if (Array.isArray(value) && value.some((v) => typeof v !== 'string' || !v.trim())) continue;
+    const list = toStringList(value);
+    if (list.length === 0) continue;
+    if (list.length === 1) {
+      const val = list[0];
+      const isInvalidAlias =
+        val !== 'lan' && !isStrictIp(val) && val.toLowerCase().replace(/^\.+|\.+$/g, '').split('.').filter(Boolean).length < 2;
+      if (isInvalidAlias) continue;
+      valid[pattern] = Array.isArray(value) ? list : val;
+      continue;
+    }
+    const ips = list.filter(isStrictIp);
+    if (ips.length === list.length) valid[pattern] = ips;
+  }
+  return mergeHosts({}, valid);
+}
+
 // 订阅 DNS 继承（字段级合并，仅限清单内字段）：
 // nameserver-policy、proxy-server-nameserver-policy、fake-ip-filter、hosts
-function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
+function inheritSubscriptionDns(src, nodeServers, isDeadLocal, subHosts) {
   // 继承机场的私有解析器：只收「非公共、非指向订阅自身 listen」的条目，剥掉策略组名后缀
+  // 若订阅已显式配置了有效的 proxy-server-nameserver（哪怕是公共 DoH），不再把 dns.nameserver 拉进节点解析
   const cleanPrivateDns = (list) =>
     toStringList(list)
       .map(stripDnsSuffix)
       .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d));
+  const hasLivePsn = toStringList(src['proxy-server-nameserver'])
+    .map(stripDnsSuffix)
+    .some((d) => d && !isDeadLocal(d));
   const inheritedPrivate = [...new Set(cleanPrivateDns(src['proxy-server-nameserver']))];
-  const privateDns = [...new Set([...cleanPrivateDns(src.nameserver), ...inheritedPrivate])];
+  const privateDns = hasLivePsn ? inheritedPrivate : [...new Set(cleanPrivateDns(src.nameserver))];
 
   // 节点解析策略只保留能命中现存节点域名的条目；依次遍历确保 proxy-server-nameserver-policy 优先（含重叠逗号键）
   const policy = {};
@@ -822,41 +863,15 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
     ? toStringList(src['fake-ip-filter']).filter((p) => isValidDomainPattern(p) && matchDomainPattern(p, nodeServers))
     : [];
 
-  // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组/含非字符串或空白项的数组、不足两段的单项别名、以及多项里混有非 IP 的
-  // （内核只认「单个合法域名别名/lan」或「全是 IP 的列表」，先跳过可避免覆盖并删掉 EXTRA_HOSTS 同名内置项）
-  const hosts = { ...EXTRA_HOSTS };
-  const hostsKeyByLower = new Map(Object.keys(hosts).map((k) => [k.toLowerCase(), k]));
-  const setHost = (pattern, val) => {
-    const prevKey = hostsKeyByLower.get(pattern.toLowerCase());
-    if (prevKey && prevKey !== pattern) delete hosts[prevKey];
-    hostsKeyByLower.set(pattern.toLowerCase(), pattern);
-    hosts[pattern] = val;
-  };
-  if (isPlainObject(config.hosts)) {
-    for (const [pattern, value] of Object.entries(config.hosts)) {
-      if (!isValidDomainPattern(pattern)) continue;
-      if (Array.isArray(value) && value.some((v) => typeof v !== 'string' || !v.trim())) continue;
-      const list = toStringList(value);
-      if (list.length === 0) continue;
-      if (list.length === 1) {
-        const val = list[0];
-        const isInvalidAlias =
-          val !== 'lan' && !isStrictIp(val) && val.toLowerCase().replace(/^\.+|\.+$/g, '').split('.').filter(Boolean).length < 2;
-        if (isInvalidAlias) continue;
-        setHost(pattern, Array.isArray(value) ? list : val);
-        continue;
-      }
-      const ips = list.filter(isStrictIp);
-      if (ips.length === list.length) setHost(pattern, ips);
-    }
-  }
+  const hosts = sanitizeHostAliases(mergeHosts(EXTRA_HOSTS, subHosts));
 
-  return { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts: sanitizeHostAliases(hosts) };
+  return { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts };
 }
 
 // 注：policy/follow-policy/respect-rules 都以对应的 nameserver 非空为生效前提，下方恒输出
 function buildDns(config, proxies, hasUsableProxy, isIpv6) {
   const src = isPlainObject(config.dns) ? config.dns : {};
+  const subHosts = sanitizeSubscriptionHosts(config.hosts);
 
   // 机场本地监听方案探测：仅把 host:port 指向订阅自身 dns.listen 的条目判为失效（不误删同机其他端口的可用 DNS）
   const listen = parseDnsEndpoint(src.listen, true);
@@ -876,14 +891,14 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
   );
   const shouldRewriteHosts =
     srcProxyServer.length === 0 || isSingleDeadLocal(srcProxyServer) || shouldRewriteByPolicy;
-  const effectiveProxies = shouldRewriteHosts ? applyHostsToProxies(proxies, config.hosts) : proxies;
+  const effectiveProxies = shouldRewriteHosts ? applyHostsToProxies(proxies, subHosts) : proxies;
   const nodeServers = shouldRewriteHosts ? collectNodeDomains(effectiveProxies) : originalNodeServers;
 
   const { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts } = inheritSubscriptionDns(
-    config,
     src,
     nodeServers,
     isDeadLocal,
+    subHosts,
   );
 
   const dns = {
@@ -1038,7 +1053,6 @@ function adaptForClient(out) {
   delete out.ebpf;
   delete out['url-rewrite'];
   delete out.script;
-  delete out['clash-for-android'];
   for (const key of Object.keys(out)) {
     if (key.startsWith('cfw-') || key.startsWith('clash-')) delete out[key];
   }
@@ -1060,7 +1074,7 @@ function adaptForClient(out) {
       if (typeof out['external-ui'] !== 'string' || !out['external-ui'].trim() || isUnsafePath(out['external-ui'])) {
         out['external-ui'] = 'ui';
       }
-      if (!out['external-ui-url']) {
+      if (typeof out['external-ui-url'] !== 'string' || !out['external-ui-url'].trim()) {
         out['external-ui-url'] = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
       }
     }
@@ -1158,8 +1172,8 @@ function main(config) {
     rules: buildRules(),
     sniffer: buildSniffer(),
   };
-  if (!out.mode) out.mode = 'rule';
-  if (!out['log-level']) out['log-level'] = 'warning';
+  if (typeof out.mode !== 'string' || !out.mode.trim()) out.mode = 'rule';
+  if (typeof out['log-level'] !== 'string' || !out['log-level'].trim()) out['log-level'] = 'warning';
   if (providerNames.length > 0) out['proxy-providers'] = finalizeProviders(providers);
   else delete out['proxy-providers'];
 
