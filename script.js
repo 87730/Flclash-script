@@ -236,8 +236,9 @@ function isInfoNode(name) {
 // 不会误伤带地区名的真节点；裸英文泛词不进过滤器，provider 里漏网的只是多显示，不影响分流
 const PROVIDER_INFO_EXCLUDE_FILTER = `(?i:${INFO_HARD.source}|${INFO_STRONG.source})`;
 
-// 内置出站名：节点同名会让内核 duplicate name 拒收整份配置
-const RESERVED_NAMES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE', 'GLOBAL']);
+// 内置出站名：节点同名会让内核 duplicate name 拒收整份配置（TAILSCALE 为 FlClash/Concord 开启 Tailscale 时的保留名）
+const BUILTIN_OUTBOUNDS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE', 'GLOBAL']);
+const RESERVED_NAMES = new Set([...BUILTIN_OUTBOUNDS, 'TAILSCALE']);
 // provider 保留名：default 为内核保留名；策略组有内联节点时会占用 GROUP_NAME，同名 provider 会触发 duplicate provider name
 const RESERVED_PROVIDER_NAMES = new Set(['default', GROUP_NAME]);
 
@@ -356,8 +357,9 @@ function processProxies(rawProxies) {
     const target = proxy['dialer-proxy'];
     if (typeof target !== 'string' || target === '') continue;
     // 指向策略组必然自环（组内含全部内联节点、含其自身），按悬空引用处理
-    if (finalNames.has(target) || RESERVED_NAMES.has(target)) continue;
+    if (finalNames.has(target) || BUILTIN_OUTBOUNDS.has(target)) continue;
     if (renameMap.has(target)) proxy['dialer-proxy'] = renameMap.get(target);
+    else if (target === 'TAILSCALE') continue;
     else delete proxy['dialer-proxy'];
     stats.dialerFixed++;
   }
