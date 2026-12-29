@@ -162,43 +162,77 @@ function extractDnsHost(dns) {
   return host && !isStrictIp(host) ? host : null;
 }
 
-// 是否本地/任意地址端点（机场私有 DNS 方案的特征）
-function isLocalDnsEndpoint(value) {
-  if (typeof value !== 'string') return false;
+// 解析 DNS/listen 端点为 { host, port }；system/dhcp/rcode 返回 null
+function parseDnsEndpoint(value, allowMissingPort = false) {
+  if (typeof value !== 'string') return null;
   let v = value.trim().toLowerCase().split('#', 1)[0].trim();
-  v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?]/, 1)[0].trim();
-  if (v === '') return false;
-  let host;
+  if (!v || /^(?:system|dhcp|rcode)(?::|$)/i.test(v)) return null;
+  let defaultPort = allowMissingPort ? '' : '53';
+  const schemeMatch = v.match(/^([a-z][a-z0-9+.-]*):\/\//);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1];
+    v = v.slice(schemeMatch[0].length);
+    if (!allowMissingPort) {
+      if (scheme === 'https') defaultPort = '443';
+      else if (scheme === 'http') defaultPort = '80';
+      else if (scheme === 'tls' || scheme === 'quic') defaultPort = '853';
+    }
+  }
+  v = v.split(/[/?]/, 1)[0].trim();
+  if (!v) return null;
+  let host = '';
+  let port = defaultPort;
   if (v.startsWith('[')) {
-    host = (v.match(/^(\[[^\]]+\])(?::\d+)?$/) || [])[1] || '';
-  } else if (/^[^:]+:\d+$/.test(v)) {
-    host = v.replace(/:\d+$/, '');
+    const m = v.match(/^\[([^\]]*)\](?::(\d+))?$/);
+    if (!m) return null;
+    host = m[1].trim();
+    if (m[2]) port = m[2];
+  } else if (/^[^:]*:\d+$/.test(v)) {
+    const idx = v.lastIndexOf(':');
+    host = v.slice(0, idx).trim();
+    port = v.slice(idx + 1);
   } else {
     host = v;
   }
+  return { host: host.replace(/\.$/, ''), port };
+}
+
+function isLoopbackHost(host) {
   return (
     host === 'localhost' ||
-    host === 'localhost.' ||
-    host === '[::1]' ||
     host === '::1' ||
-    host === '[::]' ||
-    host === '::' ||
-    /^:\d+$/.test(host) ||
-    host === '0.0.0.0' ||
     /^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(host)
   );
 }
 
-// 剥 DNS 地址的 #后缀，只取首个策略 token（#DIRECT&ecs=… 的参数不是策略名）
+// 判定 DNS 是否指向订阅自身的 dns.listen（需端口一致，避免误删同机其他端口的可用 DNS）
+function isSameLocalListen(dnsValue, listen) {
+  if (!listen || !listen.port) return false;
+  const target = parseDnsEndpoint(dnsValue, false);
+  if (!target || target.port !== listen.port) return false;
+  if (target.host === listen.host) return true;
+  return (
+    isLoopbackHost(target.host) &&
+    (listen.host === '' || listen.host === '0.0.0.0' || listen.host === '::' || isLoopbackHost(listen.host))
+  );
+}
+
+// 剥 DNS 地址中的策略组名后缀（防启动死锁），保留 DIRECT 与 ecs/h3/skip-cert-verify 等 key=value 参数
 function stripDnsSuffix(dns) {
   const str = String(dns);
   const hashIndex = str.indexOf('#');
   if (hashIndex === -1) return str;
   const prefix = str.slice(0, hashIndex).trim();
-  const policy = str.slice(hashIndex + 1).trim().split('&')[0];
-  if (/^(direct|直连)$/i.test(policy)) return `${prefix}#DIRECT`;
-  // 组名后缀不保留：本函数只清洗节点域名解析条目，经策略组出口解析会启动死锁
-  return prefix;
+  const tokens = str.slice(hashIndex + 1).split('&').map((s) => s.trim()).filter(Boolean);
+  const policyTokens = tokens.filter((t) => !t.includes('='));
+  const lastPolicy = policyTokens[policyTokens.length - 1];
+  const isDirect = lastPolicy !== undefined && /^(?:direct|直连)$/i.test(lastPolicy);
+  const params = tokens.filter((t) => {
+    const eq = t.indexOf('=');
+    return eq > 0 && eq < t.length - 1;
+  });
+  const kept = [...(isDirect ? ['DIRECT'] : []), ...params];
+  return kept.length > 0 ? `${prefix}#${kept.join('&')}` : prefix;
 }
 
 // 非地区类节点线索（地区名/代码已由 REGION_HINT 优先拦截，这里仅保留线路、协议与倍率）
@@ -673,34 +707,58 @@ function sanitizeHostAliases(hosts) {
   return result;
 }
 
+// 展开订阅策略键（支持逗号分隔多域名），跳过 geosite:/rule-set:，仅返回命中节点域名的合法模式
+function matchPolicyDomains(rawKey, nodeServers) {
+  if (/^(?:geosite|rule-set):/i.test(rawKey.trim())) return [];
+  const matched = [];
+  for (const part of rawKey.split(',')) {
+    const domain = part.trim();
+    if (isValidDomainPattern(domain) && matchDomainPattern(domain, nodeServers)) matched.push(domain);
+  }
+  return matched;
+}
+
+function collectNodeDomains(list) {
+  return new Set(
+    list
+      .map((p) => (typeof p.server === 'string' ? p.server.trim().toLowerCase().replace(/\.+$/, '') : ''))
+      .filter((s) => s && !isStrictIp(s) && isValidDomainPattern(s)),
+  );
+}
+
 // 订阅 DNS 继承（字段级合并，仅限清单内字段）：
 // nameserver-policy、proxy-server-nameserver-policy、fake-ip-filter、hosts
 function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
-  // 继承机场的私有解析器：只收「非公共、非本地失效」的条目，剥掉策略后缀
-  // 不按机场本地 DNS 方案整表清空（dns.listen 写本地监听是常态）：逐条剔除失效本地端点即可
+  // 继承机场的私有解析器：只收「非公共、非指向订阅自身 listen」的条目，剥掉策略组名后缀
   const cleanPrivateDns = (list) =>
     toStringList(list)
       .map(stripDnsSuffix)
       .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d));
-  const inheritedPrivate = cleanPrivateDns(src['proxy-server-nameserver']);
+  const inheritedPrivate = [...new Set(cleanPrivateDns(src['proxy-server-nameserver']))];
   const privateDns = [...new Set([...cleanPrivateDns(src.nameserver), ...inheritedPrivate])];
 
-  // 节点解析策略只保留能命中现存节点域名的条目
+  // 节点解析策略只保留能命中现存节点域名的条目；依次遍历确保 proxy-server-nameserver-policy 优先（含重叠逗号键）
   const policy = {};
-  const srcPolicies = {
-    ...(isPlainObject(src['nameserver-policy']) ? src['nameserver-policy'] : {}),
-    ...(isPlainObject(src['proxy-server-nameserver-policy']) ? src['proxy-server-nameserver-policy'] : {}),
-  };
-  for (const [domain, dns] of Object.entries(srcPolicies)) {
-    if (!isValidDomainPattern(domain) || !matchDomainPattern(domain, nodeServers)) continue;
-    const cleaned = toStringList(dns)
-      .map(stripDnsSuffix)
-      .filter((d) => d && !isDeadLocal(d));
-    if (cleaned.length > 0) policy[domain] = Array.isArray(dns) ? cleaned : cleaned[0];
+  for (const source of [src['nameserver-policy'], src['proxy-server-nameserver-policy']]) {
+    if (!isPlainObject(source)) continue;
+    for (const [rawKey, dns] of Object.entries(source)) {
+      const domains = matchPolicyDomains(rawKey, nodeServers);
+      if (domains.length === 0) continue;
+      const cleaned = toStringList(dns)
+        .map(stripDnsSuffix)
+        .filter((d) => d && !isDeadLocal(d));
+      if (cleaned.length === 0) continue;
+      for (const domain of domains) policy[domain] = Array.isArray(dns) ? [...cleaned] : cleaned[0];
+    }
   }
-  // 有私有解析器但没有任何策略命中时，给每个节点域名都绑上私有解析器
-  if (privateDns.length > 0 && Object.keys(policy).length === 0) {
-    for (const domain of nodeServers) policy[domain] = privateDns;
+  // 未被已有策略覆盖的节点域名统一补上私有解析器（避免部分命中时其余域名退回公共 DoH）
+  if (privateDns.length > 0) {
+    const coveredPatterns = Object.keys(policy);
+    for (const domain of nodeServers) {
+      if (!coveredPatterns.some((pattern) => matchDomainPattern(pattern, domain))) {
+        policy[domain] = [...privateDns];
+      }
+    }
   }
   // 仅当策略精确覆盖全部节点域名时才做合并（理由见 simplifyDomainPolicy）
   const policyDomains = Object.keys(policy);
@@ -750,19 +808,25 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
 function buildDns(config, proxies, hasUsableProxy, isIpv6) {
   const src = isPlainObject(config.dns) ? config.dns : {};
 
-  // 机场私有 DNS 方案探测：dns.listen 是本地端点，或 proxy-server 指向本地端点
+  // 机场本地监听方案探测：仅把 host:port 指向订阅自身 dns.listen 的条目判为失效（不误删同机其他端口的可用 DNS）
+  const listen = parseDnsEndpoint(src.listen, true);
+  const isDeadLocal = (dns) => isSameLocalListen(dns, listen);
+  const isSingleDeadLocal = (dnsValue) => {
+    const list = toStringList(dnsValue);
+    return list.length === 1 && isDeadLocal(list[0]);
+  };
   const srcProxyServer = toStringList(src['proxy-server-nameserver']);
-  const airportLocalDns = isLocalDnsEndpoint(src.listen) || srcProxyServer.some(isLocalDnsEndpoint);
-
-  // 命中该方案时其本地解析器已失效，继承时排除（isDeadLocal）
-  const effectiveProxies = airportLocalDns ? applyHostsToProxies(proxies, config.hosts) : proxies;
-  const isDeadLocal = (dns) => airportLocalDns && isLocalDnsEndpoint(dns);
-
-  const nodeServers = new Set(
-    effectiveProxies
-      .map((p) => (typeof p.server === 'string' ? p.server.trim().toLowerCase().replace(/\.+$/, '') : ''))
-      .filter((s) => s && !isStrictIp(s) && isValidDomainPattern(s)),
+  const originalNodeServers = collectNodeDomains(proxies);
+  const shouldRewriteByPolicy = [src['nameserver-policy'], src['proxy-server-nameserver-policy']].some(
+    (source) =>
+      isPlainObject(source) &&
+      Object.entries(source).some(
+        ([rawKey, dns]) => isSingleDeadLocal(dns) && matchPolicyDomains(rawKey, originalNodeServers).length > 0,
+      ),
   );
+  const shouldRewriteHosts = isSingleDeadLocal(srcProxyServer) || shouldRewriteByPolicy;
+  const effectiveProxies = shouldRewriteHosts ? applyHostsToProxies(proxies, config.hosts) : proxies;
+  const nodeServers = shouldRewriteHosts ? collectNodeDomains(effectiveProxies) : originalNodeServers;
 
   const { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts } = inheritSubscriptionDns(
     config,
@@ -798,9 +862,8 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
         ...inheritedFilter,
       ]),
     ],
-    // 节点域名解析：优先机场私有解析器，再加密 DoH 兜底（防明文污染）
-    'proxy-server-nameserver':
-      inheritedPrivate.length > 0 ? [...new Set([...inheritedPrivate, ...PROXY_SERVER_DNS])] : PROXY_SERVER_DNS,
+    // 节点域名解析：有机场私有解析器时独占使用（内核 batchExchange 并发竞速，混入公共 DoH 会抢答返回错误入口 IP）；否则用加密 DoH
+    'proxy-server-nameserver': inheritedPrivate.length > 0 ? inheritedPrivate : PROXY_SERVER_DNS,
     ...(Object.keys(proxyServerPolicy).length > 0 && { 'proxy-server-nameserver-policy': proxyServerPolicy }),
     'default-nameserver': BOOTSTRAP_DNS,
     // 无可用出口时不能指向代理组：那等于让国内网络直连 1.1.1.1 的 DoH，必然失败
