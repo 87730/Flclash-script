@@ -168,8 +168,25 @@ function isLocalDnsEndpoint(value) {
   let v = value.trim().toLowerCase().split('#', 1)[0].trim();
   v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?]/, 1)[0].trim();
   if (v === '') return false;
-  if (v.includes('127.0.0.1') || v.includes('localhost') || v.includes('[::1]')) return true;
-  return /^(?::\d+|0\.0\.0\.0(?::\d+)?|\[::\](?::\d+)?|::(?::\d+)?)$/.test(v);
+  let host;
+  if (v.startsWith('[')) {
+    host = (v.match(/^(\[[^\]]+\])(?::\d+)?$/) || [])[1] || '';
+  } else if (/^[^:]+:\d+$/.test(v)) {
+    host = v.replace(/:\d+$/, '');
+  } else {
+    host = v;
+  }
+  return (
+    host === 'localhost' ||
+    host === 'localhost.' ||
+    host === '[::1]' ||
+    host === '::1' ||
+    host === '[::]' ||
+    host === '::' ||
+    /^:\d+$/.test(host) ||
+    host === '0.0.0.0' ||
+    /^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(host)
+  );
 }
 
 // 剥 DNS 地址的 #后缀，只取首个策略 token（#DIRECT&ecs=… 的参数不是策略名）
@@ -184,9 +201,9 @@ function stripDnsSuffix(dns) {
   return prefix;
 }
 
-// 信息节点判定：硬信息词 > 地区相 > 强信息词 > 节点线索 > 弱信息词，宁可漏杀不可误杀
+// 非地区类节点线索（地区名/代码已由 REGION_HINT 优先拦截，这里仅保留线路、协议与倍率）
 const NODE_HINT =
-  /香港|台湾|台北|日本|新加坡|美国|韩国|英国|德国|法国|加拿大|澳大利亚|印度|俄罗斯|土耳其|越南|泰国|马来|菲律宾|印尼|荷兰|瑞典|瑞士|意大利|西班牙|波兰|乌克兰|迪拜|阿联酋|以色列|巴西|南非|阿根廷|澳门|\b(?:HK|TW|JP|SG|US|KR|UK|DE|FR|CA|AU|IN|RU|TR|VN|TH|MY|PH|ID|AR|NL|SE|CH|IT|ES|PL|UA|AE|IL|BR|ZA|CN2|GIA|BGP|IEPL|IPLC|H2|VLESS|VMess|Trojan|SS|SSR|TUIC|AnyTLS|Reality|gRPC|WS|TLS|Hysteria2?)\b|\d+(?:\.\d+)?\s*[xX倍]/i;
+  /\b(?:CN2|GIA|BGP|IEPL|IPLC|H2|VLESS|VMess|Trojan|SS|SSR|TUIC|AnyTLS|Reality|gRPC|WS|TLS|Hysteria2?)\b|\d+(?:\.\d+)?\s*[xX倍]/i;
 
 // 硬信息词：订阅状态通知，带地区相也判信息节点
 // 中文词 + 英文结构化格式：关键词后跟冒号（如 Traffic: / Expire:）、
@@ -293,7 +310,7 @@ function sanitizeProviders(raw) {
       continue;
     }
 
-    const name = RESERVED_PROVIDER_NAMES.has(rawName) || assigned.has(rawName) ? freeName(rawName) : rawName;
+    const name = RESERVED_PROVIDER_NAMES.has(rawName) ? freeName(rawName) : rawName;
     assigned.add(name);
     result[name] = entry;
   }
@@ -428,7 +445,6 @@ const COMMON_DNS_IPS = new Set([
 function isCommonDns(dns) {
   let raw = String(dns ?? '').trim().split('#', 1)[0].trim().toLowerCase();
   if (!raw || /^(?:system|dhcp|rcode)(?::|$)/i.test(raw)) return true;
-  if (COMMON_DNS_IPS.has(raw)) return true;
   const host = extractDnsHost(dns);
   if (host !== null) return COMMON_DNS_IPS.has(host) || COMMON_DNS_REGEX.test(host);
   // 纯 IP 主机走 extractDnsHost 拿不到域名，这里按同一套归一化（去协议/路径/方括号/端口）后查 IP 表
@@ -528,44 +544,58 @@ function transportHostPatch(proxy, server) {
 function applyHostsToProxies(proxies, hosts) {
   if (!isPlainObject(hosts)) return proxies;
 
-  const specificity = (pattern) =>
-    pattern.startsWith('+.') ? 2 : pattern.startsWith('.') ? 1 : pattern.includes('*') ? 0 : 3;
-  const entries = Object.entries(hosts)
-    .filter(([, v]) => (typeof v === 'string' && v.length > 0) || (Array.isArray(v) && v.length > 0))
-    .sort((a, b) => specificity(b[0]) - specificity(a[0]));
-  if (entries.length === 0) return proxies;
-
   // hosts 键可能大小写混杂，建小写索引查表（值本身保持原样）
   const hostsByLowerKey = new Map(Object.entries(hosts).map(([k, v]) => [k.toLowerCase(), v]));
 
   // hosts 值可以指向另一个 hosts 键（链式映射），递归解到最终目标，环则放弃
   const resolveTarget = (pattern, value, stack = []) => {
-    if (stack.includes(pattern)) return null;
-    let target = Array.isArray(value) ? value.find((v) => typeof v === 'string' && v.length > 0) : value;
-    if (typeof target !== 'string' || target.length === 0) return null;
+    const key = pattern.toLowerCase();
+    if (stack.includes(key)) return null;
+    const raw = Array.isArray(value) ? value.find((v) => typeof v === 'string' && v.trim().length > 0) : value;
+    if (typeof raw !== 'string') return null;
+    const target = raw.trim();
+    if (!target) return null;
     if (hostsByLowerKey.has(target.toLowerCase()) && !isStrictIp(target)) {
-      return resolveTarget(target, hostsByLowerKey.get(target.toLowerCase()), [...stack, pattern]);
+      return resolveTarget(target, hostsByLowerKey.get(target.toLowerCase()), [...stack, key]);
     }
     return target;
   };
 
+  // 优先级对齐内核 DomainTrie：精确 > +.根域 > 单级 * 通配 > . 后缀 > +.后缀
+  // 仅收录最终能落到严格 IP 的条目，避免把域名→域名别名提前替换后弄丢原域名 DNS 策略
   const exact = new Map();
+  const exactFallback = new Map();
   const wildcard = [];
-  for (const [pattern, value] of entries) {
+  for (const [pattern, value] of Object.entries(hosts)) {
     const target = resolveTarget(pattern, value);
-    if (!target) continue;
-    if (pattern.includes('*') || pattern.startsWith('+.') || pattern.startsWith('.')) wildcard.push([pattern, target]);
-    else exact.set(pattern.toLowerCase(), target);
+    if (!target || !isStrictIp(target)) continue;
+    const lower = pattern.toLowerCase();
+    if (lower.startsWith('+.')) {
+      const suffix = lower.slice(2);
+      if (suffix) {
+        exactFallback.set(suffix, target);
+        wildcard.push([`.${suffix}`, target, 1]);
+      }
+    } else if (lower.startsWith('.')) {
+      wildcard.push([lower, target, 2]);
+    } else if (lower.includes('*')) {
+      wildcard.push([lower, target, 3]);
+    } else {
+      exact.set(lower, target);
+    }
   }
+  if (exact.size === 0 && exactFallback.size === 0 && wildcard.length === 0) return proxies;
+  wildcard.sort((a, b) => b[2] - a[2]);
 
   const TLS_SNI_TYPES = new Set(['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
   return proxies.map((proxy) => {
     const server = proxy.server;
     if (typeof server !== 'string' || isStrictIp(server)) return proxy;
-    let target = exact.get(server.toLowerCase());
+    const serverKey = server.trim().toLowerCase();
+    let target = exact.get(serverKey) || exactFallback.get(serverKey);
     if (!target) {
       for (const [pattern, resolved] of wildcard) {
-        if (matchDomainPattern(pattern, server)) { target = resolved; break; }
+        if (matchDomainPattern(pattern, serverKey)) { target = resolved; break; }
       }
     }
     if (!target) return proxy;
@@ -639,20 +669,14 @@ function sanitizeHostAliases(hosts) {
 // 订阅 DNS 继承（字段级合并，仅限清单内字段）：
 // nameserver-policy、proxy-server-nameserver-policy、fake-ip-filter、hosts
 function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
-  const srcProxyServer = toStringList(src['proxy-server-nameserver']);
-
   // 继承机场的私有解析器：只收「非公共、非本地失效」的条目，剥掉策略后缀
   // 不按机场本地 DNS 方案整表清空（dns.listen 写本地监听是常态）：逐条剔除失效本地端点即可
-  const inheritedPrivate = srcProxyServer
-    .map(stripDnsSuffix)
-    .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d));
-  const privateDns = [
-    ...new Set(
-      [...toStringList(src.nameserver), ...inheritedPrivate]
-        .map(stripDnsSuffix)
-        .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d)),
-    ),
-  ];
+  const cleanPrivateDns = (list) =>
+    toStringList(list)
+      .map(stripDnsSuffix)
+      .filter((d) => d && !isCommonDns(d) && !isDeadLocal(d));
+  const inheritedPrivate = cleanPrivateDns(src['proxy-server-nameserver']);
+  const privateDns = [...new Set([...cleanPrivateDns(src.nameserver), ...inheritedPrivate])];
 
   // 节点解析策略只保留能命中现存节点域名的条目
   const policy = {};
@@ -662,7 +686,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
   };
   for (const [domain, dns] of Object.entries(srcPolicies)) {
     if (!isValidDomainPattern(domain) || !matchDomainPattern(domain, nodeServers)) continue;
-    const cleaned = (Array.isArray(dns) ? toStringList(dns) : toStringList([dns]))
+    const cleaned = toStringList(dns)
       .map(stripDnsSuffix)
       .filter((d) => d && !isDeadLocal(d));
     if (cleaned.length > 0) policy[domain] = Array.isArray(dns) ? cleaned : cleaned[0];
@@ -687,6 +711,13 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
   // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组、不足两段的单项别名、以及多项里混有非 IP 的
   // （内核只认「单个合法域名别名/lan」或「全是 IP 的列表」，先跳过可避免覆盖并删掉 EXTRA_HOSTS 同名内置项）
   const hosts = { ...EXTRA_HOSTS };
+  const hostsKeyByLower = new Map(Object.keys(hosts).map((k) => [k.toLowerCase(), k]));
+  const setHost = (pattern, val) => {
+    const prevKey = hostsKeyByLower.get(pattern.toLowerCase());
+    if (prevKey && prevKey !== pattern) delete hosts[prevKey];
+    hostsKeyByLower.set(pattern.toLowerCase(), pattern);
+    hosts[pattern] = val;
+  };
   if (isPlainObject(config.hosts)) {
     for (const [pattern, value] of Object.entries(config.hosts)) {
       const list = toStringList(value);
@@ -696,11 +727,11 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
         const isInvalidAlias =
           val !== 'lan' && !isStrictIp(val) && val.toLowerCase().replace(/^\.+|\.+$/g, '').split('.').filter(Boolean).length < 2;
         if (isInvalidAlias) continue;
-        hosts[pattern] = Array.isArray(value) ? list : val;
+        setHost(pattern, Array.isArray(value) ? list : val);
         continue;
       }
       const ips = list.filter(isStrictIp);
-      if (ips.length === list.length) hosts[pattern] = ips;
+      if (ips.length === list.length) setHost(pattern, ips);
     }
   }
 
@@ -721,8 +752,8 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
 
   const nodeServers = new Set(
     effectiveProxies
-      .map((p) => (typeof p.server === 'string' ? p.server.toLowerCase() : ''))
-      .filter((s) => s && !isStrictIp(s)),
+      .map((p) => (typeof p.server === 'string' ? p.server.trim().toLowerCase().replace(/\.+$/, '') : ''))
+      .filter((s) => s && !isStrictIp(s) && isValidDomainPattern(s)),
   );
 
   const { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts } = inheritSubscriptionDns(
@@ -959,14 +990,18 @@ function main(config) {
   const hasUsableProxy = processed.length > 0 || providerNames.length > 0;
 
   const isIpv6 =
-    config.ipv6 !== undefined
+    config.ipv6 != null
       ? Boolean(config.ipv6)
-      : isPlainObject(config.dns) && config.dns.ipv6 !== undefined
+      : isPlainObject(config.dns) && config.dns.ipv6 != null
         ? Boolean(config.dns.ipv6)
         : OPTIONS.defaultIpv6;
 
   // DNS 层（可能按 hosts 改写节点 server，以其返回的 proxies 为准）
   const { dns, hosts, proxies } = buildDns(config, processed, hasUsableProxy, isIpv6);
+
+  const userProfile = isPlainObject(config.profile)
+    ? Object.fromEntries(Object.entries(config.profile).filter(([, v]) => v != null))
+    : {};
 
   // 装配
   const out = {
@@ -982,7 +1017,7 @@ function main(config) {
       'store-selected': true,
       'store-fake-ip': true,
       // 订阅/客户端已声明的 profile 选项优先，不反向覆盖
-      ...(isPlainObject(config.profile) ? config.profile : {}),
+      ...userProfile,
     },
     proxies,
     'proxy-groups': buildGroups(proxies.map((p) => p.name), providerNames),
