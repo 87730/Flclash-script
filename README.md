@@ -50,7 +50,7 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
   12. RULE-SET,cn,DIRECT                          - 国内域名直连
   13. RULE-SET,private_ip,DIRECT                   - 内网 IP 兜底（解析一次，与 cn_ip 共用结果）
   14. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
-  15. blockForeignQuic (AND UDP 443 + NOT 国内规则集),REJECT - 拦截国外 QUIC，回退 TCP
+  15. AND UDP 443 + NOT (cn / cn_ip),REJECT         - 拦截国外 QUIC，回退 TCP
   16. MATCH,节点选择                              - 其余流量走代理
 ```
 

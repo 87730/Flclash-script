@@ -561,7 +561,7 @@ function applyHostsToProxies(proxies, hosts) {
     return target;
   };
 
-  // 优先级对齐内核 DomainTrie：精确 > +.根域 > 单级 * 通配 > . 后缀 > +.后缀
+  // 优先级对齐内核 DomainTrie（trie.Search）：精确 > +.根域；通配按自 TLD 向左逐段 精确 > 单级 * > . / +. 后缀
   // 仅收录最终能落到严格 IP 的条目，避免把域名→域名别名提前替换后弄丢原域名 DNS 策略
   const exact = new Map();
   const exactFallback = new Map();
@@ -574,24 +574,31 @@ function applyHostsToProxies(proxies, hosts) {
       const suffix = lower.slice(2);
       if (suffix) {
         exactFallback.set(suffix, target);
-        wildcard.push([`.${suffix}`, target, 1]);
+        wildcard.push([`.${suffix}`, target]);
       }
-    } else if (lower.startsWith('.')) {
-      wildcard.push([lower, target, 2]);
-    } else if (lower.includes('*')) {
-      wildcard.push([lower, target, 3]);
+    } else if (lower.startsWith('.') || lower.includes('*')) {
+      wildcard.push([lower, target]);
     } else {
       exact.set(lower, target);
     }
   }
   if (exact.size === 0 && exactFallback.size === 0 && wildcard.length === 0) return proxies;
-  wildcard.sort((a, b) => b[2] - a[2]);
+  const labelRank = (part) => (part === '' ? 1 : part === '*' ? 2 : 3);
+  wildcard.sort((a, b) => {
+    const revA = a[0].split('.').reverse();
+    const revB = b[0].split('.').reverse();
+    for (let i = 0; i < Math.min(revA.length, revB.length); i++) {
+      const diff = labelRank(revB[i]) - labelRank(revA[i]);
+      if (diff !== 0) return diff;
+    }
+    return revB.length - revA.length;
+  });
 
   const TLS_SNI_TYPES = new Set(['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
   return proxies.map((proxy) => {
     const server = proxy.server;
     if (typeof server !== 'string' || isStrictIp(server)) return proxy;
-    const serverKey = server.trim().toLowerCase();
+    const serverKey = server.trim().toLowerCase().replace(/\.+$/, '');
     let target = exact.get(serverKey) || exactFallback.get(serverKey);
     if (!target) {
       for (const [pattern, resolved] of wildcard) {
@@ -708,7 +715,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
     srcMode === undefined || (typeof srcMode === 'string' && srcMode.trim().toLowerCase() === 'blacklist');
   const inheritedFilter = canInherit ? toStringList(src['fake-ip-filter']).filter(isValidDomainPattern) : [];
 
-  // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组、不足两段的单项别名、以及多项里混有非 IP 的
+  // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组/含非字符串或空白项的数组、不足两段的单项别名、以及多项里混有非 IP 的
   // （内核只认「单个合法域名别名/lan」或「全是 IP 的列表」，先跳过可避免覆盖并删掉 EXTRA_HOSTS 同名内置项）
   const hosts = { ...EXTRA_HOSTS };
   const hostsKeyByLower = new Map(Object.keys(hosts).map((k) => [k.toLowerCase(), k]));
@@ -720,6 +727,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
   };
   if (isPlainObject(config.hosts)) {
     for (const [pattern, value] of Object.entries(config.hosts)) {
+      if (Array.isArray(value) && value.some((v) => typeof v !== 'string' || !v.trim())) continue;
       const list = toStringList(value);
       if (list.length === 0) continue;
       if (list.length === 1) {
@@ -795,7 +803,7 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
       inheritedPrivate.length > 0 ? [...new Set([...inheritedPrivate, ...PROXY_SERVER_DNS])] : PROXY_SERVER_DNS,
     ...(Object.keys(proxyServerPolicy).length > 0 && { 'proxy-server-nameserver-policy': proxyServerPolicy }),
     'default-nameserver': BOOTSTRAP_DNS,
-    // 无可用出口时不能指向代理组：那等于让国内网络直连 8.8.8.8 的 DoH，必然失败
+    // 无可用出口时不能指向代理组：那等于让国内网络直连 1.1.1.1 的 DoH，必然失败
     nameserver: hasUsableProxy ? FOREIGN_DNS : CN_DNS,
     'nameserver-policy': {
       'rule-set:private': 'system',
