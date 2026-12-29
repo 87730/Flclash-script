@@ -40,17 +40,18 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
   2. AND,((DST-PORT,123),(NETWORK,udp)),DIRECT    - NTP 对时直连
   3. RULE-SET,private,DIRECT                      - 内网域名直连
   4. RULE-SET,private_ip,DIRECT,no-resolve         - 内网 IP 直连（已有真实 IP 时直接判，不解析）
-  5. DST-PORT,853,REJECT                          - 拦截 DoT（排在内网规则之后，不误伤内网 DoT；注意：也会拦系统“私人 DNS”如 dns.alidns.com:853 和自建公网 DoT）
+  5. DST-PORT,853,REJECT                          - 拦截 DoT/DoQ（TCP/UDP 853；排在内网规则之后，不误伤内网；注意：也会拦系统“私人 DNS”如 dns.alidns.com:853 和自建公网 DoT/DoQ）
   6. RULE-SET,apple_cn,DIRECT                     - 苹果服务直连
   7. RULE-SET,microsoft_cn,DIRECT                 - 微软服务直连
   8. RULE-SET,steam_cn,DIRECT                     - Steam 下载直连
   9. RULE-SET,ads,REJECT-DROP                     - 广告拦截（静默丢弃，压住重试）
-  10. DOMAIN-SUFFIX,googleapis.cn,节点选择         - googleapis.cn 国内直连不通，排在 cn 前走代理
-  11. RULE-SET,cn,DIRECT                          - 国内域名直连
-  12. RULE-SET,private_ip,DIRECT                   - 内网 IP 兜底（解析一次，与 cn_ip 共用结果）
-  13. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
-  14. blockForeignQuic (AND UDP 443 + NOT 国内规则集),REJECT - 拦截国外 QUIC，回退 TCP
-  15. MATCH,节点选择                              - 其余流量走代理
+  10. AND UDP 443 + googleapis.cn,REJECT          - 拦截 googleapis.cn 的 QUIC（避免被 cn 规则集豁免）
+  11. DOMAIN-SUFFIX,googleapis.cn,节点选择         - googleapis.cn 国内直连不通，排在 cn 前走代理
+  12. RULE-SET,cn,DIRECT                          - 国内域名直连
+  13. RULE-SET,private_ip,DIRECT                   - 内网 IP 兜底（解析一次，与 cn_ip 共用结果）
+  14. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
+  15. blockForeignQuic (AND UDP 443 + NOT 国内规则集),REJECT - 拦截国外 QUIC，回退 TCP
+  16. MATCH,节点选择                              - 其余流量走代理
 ```
 
 ---

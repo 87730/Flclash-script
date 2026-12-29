@@ -43,7 +43,7 @@ const FOREIGN_DNS = [`https://1.1.1.1/dns-query#${GROUP_NAME}`];
 
 // 路由器管理域名：成套覆盖主流品牌，走 system 解析（只有路由器自己的 DNS 才认识
 // 它们、返回内网地址；走公网 DoH 拿到的是公网 IP，管理页照样打不开）
-// 其中 router.asus.com / linksyssmartwifi.com 上游过滤表已有，这里列出是为了解析策略一并覆盖
+// 其中 upstream fakeip-filter 仅含 *.router.asus.com / *.linksyssmartwifi.com（不含根域名），这里以 +. 一并覆盖根域与解析策略
 // 华为用 mediarouter.home（部分型号）；纯 IP 管理的品牌（如中兴）不用列；.local 由内网规则集兜底
 const ROUTER_ADMIN_DOMAINS = [
   'miwifi.com', // 小米 / 红米
@@ -90,12 +90,35 @@ function toStringList(value) {
   return list.filter((item) => typeof item === 'string').map((item) => item.trim()).filter(Boolean);
 }
 
-function isIpAddress(value) {
-  return (
-    typeof value === 'string' &&
-    (/^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(value) ||
-      value.includes(':'))
-  );
+const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+// 严格 IP 校验（与内核 IpAddr 解析一致）：IPv4 四段十进制；IPv6 每段 1-4 位十六进制，
+// 「::」至多一次，尾部可带合法 IPv4（占两段），总段数 8（有「::」时少于 8）
+function isStrictIp(value) {
+  if (typeof value !== 'string') return false;
+  if (IPV4_REGEX.test(value)) return true;
+  if (!value.includes(':')) return false;
+  const halves = value.split('::');
+  if (halves.length > 2) return false;
+  const groupsOf = (part) => (part === '' ? [] : part.split(':'));
+  const head = groupsOf(halves[0]);
+  const tail = halves.length === 2 ? groupsOf(halves[1]) : [];
+  const all = [...head, ...tail];
+  let count = 0;
+  for (let i = 0; i < all.length; i++) {
+    const group = all[i];
+    // IPv4 只能是整串的最后一段（「::」之后有内容时在 tail 末尾，否则在 head 末尾）
+    const isLast = i === all.length - 1 && (halves.length === 1 || tail.length > 0);
+    if (isLast && group.includes('.')) {
+      if (!IPV4_REGEX.test(group)) return false;
+      count += 2;
+    } else if (/^[0-9a-f]{1,4}$/i.test(group)) {
+      count += 1;
+    } else {
+      return false;
+    }
+  }
+  return halves.length === 2 ? count < 8 : count === 8;
 }
 
 // 域名模式匹配：精确 / +.suffix（含自身）/ .suffix（仅子域）/ *（单级）
@@ -136,38 +159,7 @@ function extractDnsHost(dns) {
     host = /^[^:]+:\d+$/.test(raw) ? raw.replace(/:\d+$/, '') : raw;
   }
   host = host.trim().toLowerCase().replace(/\.$/, '');
-  return host && !isIpAddress(host) ? host : null;
-}
-
-const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-
-// 严格 IP 校验（与内核 IpAddr 解析一致）：IPv4 四段十进制；IPv6 每段 1-4 位十六进制，
-// 「::」至多一次，尾部可带合法 IPv4（占两段），总段数 8（有「::」时少于 8）
-function isStrictIp(value) {
-  if (typeof value !== 'string') return false;
-  if (IPV4_REGEX.test(value)) return true;
-  if (!value.includes(':')) return false;
-  const halves = value.split('::');
-  if (halves.length > 2) return false;
-  const groupsOf = (part) => (part === '' ? [] : part.split(':'));
-  const head = groupsOf(halves[0]);
-  const tail = halves.length === 2 ? groupsOf(halves[1]) : [];
-  const all = [...head, ...tail];
-  let count = 0;
-  for (let i = 0; i < all.length; i++) {
-    const group = all[i];
-    // IPv4 只能是整串的最后一段（「::」之后有内容时在 tail 末尾，否则在 head 末尾）
-    const isLast = i === all.length - 1 && (halves.length === 1 || tail.length > 0);
-    if (isLast && group.includes('.')) {
-      if (!IPV4_REGEX.test(group)) return false;
-      count += 2;
-    } else if (/^[0-9a-f]{1,4}$/i.test(group)) {
-      count += 1;
-    } else {
-      return false;
-    }
-  }
-  return halves.length === 2 ? count < 8 : count === 8;
+  return host && !isStrictIp(host) ? host : null;
 }
 
 // 是否本地/任意地址端点（机场私有 DNS 方案的特征）
@@ -246,32 +238,63 @@ const PROVIDER_INFO_EXCLUDE_FILTER = `(?i:${INFO_HARD.source}|${INFO_STRONG.sour
 
 // 内置出站名：节点同名会让内核 duplicate name 拒收整份配置
 const RESERVED_NAMES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE', 'GLOBAL']);
+// provider 保留名：default 为内核保留名；策略组有内联节点时会占用 GROUP_NAME，同名 provider 会触发 duplicate provider name
+const RESERVED_PROVIDER_NAMES = new Set(['default', GROUP_NAME]);
+
+function isUnsafePath(p) {
+  if (typeof p !== 'string' || p.trim() === '') return false;
+  return /^(?:[a-z]:[\\/]|[\\/])/i.test(p.trim()) || p.split(/[\\/]/).includes('..');
+}
 
 // provider 一条坏全盘坏（非对象条目会被展开成字符键让内核拒收），先筛：
 // type 仅 http/file/inline，http 须有 url，inline 须有 payload，file 须有 path
 function sanitizeProviders(raw) {
   if (!isPlainObject(raw)) return {};
   const hasText = (v) => typeof v === 'string' && v.trim() !== '';
+  const allNames = new Set(Object.keys(raw));
+  const assigned = new Set();
+  const freeName = (base) => {
+    let n = 2;
+    while (allNames.has(`${base} ${n}`) || assigned.has(`${base} ${n}`) || RESERVED_PROVIDER_NAMES.has(`${base} ${n}`)) n++;
+    return `${base} ${n}`;
+  };
+  const cleanOptionalPayload = (entry) => {
+    if (!('payload' in entry)) return;
+    const payload = Array.isArray(entry.payload) ? entry.payload.filter(isPlainObject) : [];
+    if (payload.length > 0) entry.payload = payload;
+    else delete entry.payload;
+  };
   const result = {};
 
-  for (const [name, provider] of Object.entries(raw)) {
+  for (const [rawName, provider] of Object.entries(raw)) {
     if (!isPlainObject(provider)) continue;
     const type = String(provider.type ?? '').trim().toLowerCase();
+    let entry;
 
     if (type === 'http') {
       if (!hasText(provider.url)) continue;
-      result[name] = { ...provider, type };
+      entry = { ...provider, type };
+      if (isUnsafePath(entry.path)) delete entry.path;
+      cleanOptionalPayload(entry);
     } else if (type === 'file') {
       if (!hasText(provider.path)) continue;
-      result[name] = { ...provider, type };
+      // 不拦截绝对路径：可能位于 HomeDir / SAFE_PATHS 内，或处于 Android（CMFA 免校验）
+      entry = { ...provider, type };
+      cleanOptionalPayload(entry);
     } else if (type === 'inline') {
       if (!Array.isArray(provider.payload)) continue;
       // payload 里的非对象条目一并筛掉
       const payload = provider.payload.filter(isPlainObject);
       if (payload.length === 0) continue;
-      result[name] = { ...provider, type, payload };
+      entry = { ...provider, type, payload };
+    } else {
+      // 其余 type 一律丢弃
+      continue;
     }
-    // 其余 type 一律丢弃
+
+    const name = RESERVED_PROVIDER_NAMES.has(rawName) || assigned.has(rawName) ? freeName(rawName) : rawName;
+    assigned.add(name);
+    result[name] = entry;
   }
   return result;
 }
@@ -300,7 +323,7 @@ function processProxies(rawProxies) {
   for (const proxy of rawProxies) {
     if (!isPlainObject(proxy)) { stats.dropped++; continue; }
     const type = String(proxy.type ?? '').toLowerCase();
-    if (type === 'direct' || type === 'reject' || type === 'rematch') { stats.dropped++; continue; }
+    if (type === 'direct' || type === 'reject' || type === 'rematch' || type === 'dns') { stats.dropped++; continue; }
     if (typeof proxy.name !== 'string' || proxy.name.trim() === '') { stats.dropped++; continue; }
     // 与组名/内置名同名的节点交给改名处理，不走信息过滤（否则会被静默丢弃）
     if (proxy.name !== GROUP_NAME && !RESERVED_NAMES.has(proxy.name) && isInfoNode(proxy.name)) { stats.dropped++; continue; }
@@ -417,12 +440,18 @@ function isCommonDns(dns) {
   return COMMON_DNS_IPS.has(bare);
 }
 
-// fake-ip-filter 条目校验：规则语法、空标签、空白会让内核拒收，不能继承
-function isValidFakeIpPattern(pattern) {
-  if (typeof pattern !== 'string') return false;
-  const body = pattern.startsWith('+.') ? pattern.slice(2) : pattern.startsWith('.') ? pattern.slice(1) : pattern;
-  if (!body || /[\s,:/]/.test(body)) return false;
-  return body.split('.').every((label) => label.length > 0);
+// 与内核 trie.ValidAndSplitDomain 一致：禁用尾点、空白、规则前缀/分隔符、中间空段；
+// 「+」仅允许占据首段且后接标签（+.example.com）；「*」仅允许占据整段
+function isValidDomainPattern(pattern) {
+  if (typeof pattern !== 'string' || !pattern || pattern.endsWith('.') || /[\s,:/]/.test(pattern)) return false;
+  const parts = pattern.split('.');
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i > 0 && part === '') return false;
+    if (part.includes('+') && (part !== '+' || i !== 0 || parts.length === 1)) return false;
+    if (part.includes('*') && part !== '*') return false;
+  }
+  return true;
 }
 
 // 同机场同解析器的节点域名收敛成 +.父域名：分组取去首段（末两段会把
@@ -442,7 +471,7 @@ function simplifyDomainPolicy(policy) {
     const parts = domain.split('.');
     const keep =
       domain.startsWith('+.') || domain.startsWith('.') || domain.includes('*') ||
-      isIpAddress(domain) || parts.length < 3;
+      isStrictIp(domain) || parts.length < 3;
     const key = keep ? `keep:${domain}` : parts.slice(1).join('.');
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push({ domain, dns, dnsKey: JSON.stringify(Array.isArray(dns) ? [...dns].sort() : dns) });
@@ -512,7 +541,7 @@ function applyHostsToProxies(proxies, hosts) {
     if (stack.includes(pattern)) return null;
     let target = Array.isArray(value) ? value.find((v) => typeof v === 'string' && v.length > 0) : value;
     if (typeof target !== 'string' || target.length === 0) return null;
-    if (hostsByLowerKey.has(target.toLowerCase()) && !isIpAddress(target)) {
+    if (hostsByLowerKey.has(target.toLowerCase()) && !isStrictIp(target)) {
       return resolveTarget(target, hostsByLowerKey.get(target.toLowerCase()), [...stack, pattern]);
     }
     return target;
@@ -530,7 +559,7 @@ function applyHostsToProxies(proxies, hosts) {
   const TLS_SNI_TYPES = new Set(['trojan', 'hysteria', 'hysteria2', 'tuic', 'anytls']);
   return proxies.map((proxy) => {
     const server = proxy.server;
-    if (typeof server !== 'string' || isIpAddress(server)) return proxy;
+    if (typeof server !== 'string' || isStrictIp(server)) return proxy;
     let target = exact.get(server.toLowerCase());
     if (!target) {
       for (const [pattern, resolved] of wildcard) {
@@ -630,7 +659,7 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
     ...(isPlainObject(src['proxy-server-nameserver-policy']) ? src['proxy-server-nameserver-policy'] : {}),
   };
   for (const [domain, dns] of Object.entries(srcPolicies)) {
-    if (!matchDomainPattern(domain, nodeServers)) continue;
+    if (!isValidDomainPattern(domain) || !matchDomainPattern(domain, nodeServers)) continue;
     const cleaned = (Array.isArray(dns) ? toStringList(dns) : toStringList([dns]))
       .map(stripDnsSuffix)
       .filter((d) => d && !isDeadLocal(d));
@@ -651,17 +680,21 @@ function inheritSubscriptionDns(config, src, nodeServers, isDeadLocal) {
   const srcMode = src['fake-ip-filter-mode'];
   const canInherit =
     srcMode === undefined || (typeof srcMode === 'string' && srcMode.trim().toLowerCase() === 'blacklist');
-  const inheritedFilter = canInherit ? toStringList(src['fake-ip-filter']).filter(isValidFakeIpPattern) : [];
+  const inheritedFilter = canInherit ? toStringList(src['fake-ip-filter']).filter(isValidDomainPattern) : [];
 
-  // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组，以及多项里混有非 IP 的
-  // （内核只认「单个域名别名」或「全是 IP 的列表」，否则整份配置被拒）
+  // hosts 全量保留订阅条目，只跳过值不合规的：数字/对象/空数组、不足两段的单项别名、以及多项里混有非 IP 的
+  // （内核只认「单个合法域名别名/lan」或「全是 IP 的列表」，先跳过可避免覆盖并删掉 EXTRA_HOSTS 同名内置项）
   const hosts = { ...EXTRA_HOSTS };
   if (isPlainObject(config.hosts)) {
     for (const [pattern, value] of Object.entries(config.hosts)) {
       const list = toStringList(value);
       if (list.length === 0) continue;
       if (list.length === 1) {
-        hosts[pattern] = Array.isArray(value) ? list : list[0];
+        const val = list[0];
+        const isInvalidAlias =
+          val !== 'lan' && !isStrictIp(val) && val.toLowerCase().replace(/^\.+|\.+$/g, '').split('.').filter(Boolean).length < 2;
+        if (isInvalidAlias) continue;
+        hosts[pattern] = Array.isArray(value) ? list : val;
         continue;
       }
       const ips = list.filter(isStrictIp);
@@ -687,7 +720,7 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
   const nodeServers = new Set(
     effectiveProxies
       .map((p) => (typeof p.server === 'string' ? p.server.toLowerCase() : ''))
-      .filter((s) => s && !isIpAddress(s)),
+      .filter((s) => s && !isStrictIp(s)),
   );
 
   const { inheritedPrivate, proxyServerPolicy, inheritedFilter, hosts } = inheritSubscriptionDns(
@@ -733,6 +766,10 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
     nameserver: hasUsableProxy ? FOREIGN_DNS : CN_DNS,
     'nameserver-policy': {
       'rule-set:private': 'system',
+      // 路由器管理域名须排在 rule-set:cn 之前，否则 melogin.cn / falogin.cn / luyou.360.cn 及子域会被 +.cn 抢先命中
+      ...Object.fromEntries(ROUTER_ADMIN_DOMAINS.map((domain) => [`+.${domain}`, 'system'])),
+      // googleapis.cn 国内直连不通（cn 规则集含 +.cn），排在 cn 之前避免绕过 Fake-IP 或非 A/AAAA 查询落入国内 DNS
+      '+.googleapis.cn': hasUsableProxy ? FOREIGN_DNS : CN_DNS,
       // 固定直连的域名解析也用国内 DNS；rule-set 每个单独成键
       'rule-set:cn': CN_DNS,
       'rule-set:apple_cn': CN_DNS,
@@ -741,8 +778,6 @@ function buildDns(config, proxies, hasUsableProxy, isIpv6) {
       'time.*.com': CN_DNS,
       'time.*.apple.com': CN_DNS,
       '+.pool.ntp.org': CN_DNS,
-      // 路由器管理域名走 system 解析（只有路由器自己的 DNS 才返回内网地址）
-      ...Object.fromEntries(ROUTER_ADMIN_DOMAINS.map((domain) => [`+.${domain}`, 'system'])),
     },
     'direct-nameserver': DIRECT_DNS,
     'direct-nameserver-follow-policy': true,
@@ -775,7 +810,7 @@ function buildSniffer() {
     'parse-pure-ip': true,
     'override-destination': true,
     sniff: {
-      HTTP: { ports: ['80', '8080-8880'], 'override-destination': true },
+      HTTP: { ports: ['80', '8080-8880'] },
       TLS: { ports: ['443', '8443'] },
       QUIC: { ports: ['443', '8443'] },
     },
@@ -796,7 +831,8 @@ function buildRules() {
     'RULE-SET,microsoft_cn,DIRECT',
     'RULE-SET,steam_cn,DIRECT',
     'RULE-SET,ads,REJECT-DROP',
-    // googleapis.cn 在国内直连不通（cn 规则集含 +.cn），须排在 cn 之前走代理
+    // googleapis.cn 在国内直连不通（cn 规则集含 +.cn），须排在 cn 之前拦截 QUIC 并走代理
+    'AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.cn)),REJECT',
     `DOMAIN-SUFFIX,googleapis.cn,${GROUP_NAME}`,
     'RULE-SET,cn,DIRECT',
     // 解析一次：让 private_ip 与后面的 cn_ip 共用这次解析结果（放 cn_ip 前面是关键；
@@ -808,6 +844,21 @@ function buildRules() {
     `MATCH,${GROUP_NAME}`,
   ];
 }
+
+// 控制器相关键：其中 unix / pipe / external-doh-server 在内核中不校验 secret
+const CONTROLLER_KEYS = [
+  'secret',
+  'external-controller',
+  'external-controller-tls',
+  'external-controller-unix',
+  'external-controller-pipe',
+  'external-controller-cors',
+  'external-controller-routing-mark',
+  'external-doh-server',
+  'external-ui',
+  'external-ui-url',
+  'external-ui-name',
+];
 
 // 开放远程控制却没设密码时把公网控制器收敛到回环（安全底线，两种模式都执行）
 function convergeController(out) {
@@ -834,21 +885,34 @@ function adaptForClient(out) {
   for (const key of Object.keys(out)) {
     if (key.startsWith('cfw-') || key.startsWith('clash-')) delete out[key];
   }
+  // 脚本已重写 proxy-groups / rule-providers / rules，保留旧 sub-rules / tunnels 会因悬空引用拒收
+  delete out['sub-rules'];
+  delete out.tunnels;
+
+  const cleanController = (fillUiDefaults) => {
+    if (!OPTIONS.allowRemoteController) {
+      // 远程关即无控制器：与清理模式一致，订阅自带的控制器及免密接口一律不保留（安全底线不因保底模式豁免）
+      for (const key of CONTROLLER_KEYS) delete out[key];
+      return;
+    }
+    // 订阅自带的免密钥控制/DoH 端点不继承
+    delete out['external-controller-unix'];
+    delete out['external-controller-pipe'];
+    delete out['external-doh-server'];
+    if (fillUiDefaults) {
+      if (!out['external-ui'] || isUnsafePath(out['external-ui'])) out['external-ui'] = 'ui';
+      if (!out['external-ui-url']) {
+        out['external-ui-url'] = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
+      }
+    }
+    convergeController(out);
+  };
 
   if (!OPTIONS.cleanup) {
     // 保底模式：只清掉必然引发客户端报错/冲突的项，其余保留订阅原值
     if (!out['mixed-port'] && !out.port) out['mixed-port'] = 7890;
     delete out.tun;
-    if (!OPTIONS.allowRemoteController) {
-      // 远程关即无控制器：与清理模式一致，订阅自带的公网控制器不保留（安全底线不因保底模式豁免）
-      delete out.secret;
-      delete out['external-controller'];
-      delete out['external-controller-tls'];
-      delete out['external-ui'];
-      delete out['external-ui-url'];
-    } else {
-      convergeController(out);
-    }
+    cleanController(false);
     return;
   }
 
@@ -866,27 +930,17 @@ function adaptForClient(out) {
   delete out['routing-mark'];
 
   // 控制器与面板默认交还客户端，开放远程控制时才保留
-  if (!OPTIONS.allowRemoteController) {
-    delete out.secret;
-    delete out['external-controller'];
-    delete out['external-controller-tls'];
-    delete out['external-ui'];
-    delete out['external-ui-url'];
-  } else {
-    if (!out['external-ui']) out['external-ui'] = 'ui';
-    if (!out['external-ui-url']) {
-      out['external-ui-url'] = 'https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip';
-    }
-    convergeController(out);
-  }
+  cleanController(true);
 
-  // 内核行为开关：除嗅探外由客户端/内核自身管理，订阅写死只会冲突
-  // （嗅探由脚本开启，见 buildSniffer）
-  delete out.tun;
-  delete out.experimental;
-  delete out['find-process-mode'];
-  delete out['geodata-mode'];
-  delete out['geox-url'];
+  // 内核行为、额外入站与 Geo 开关：除嗅探外由客户端/内核自身管理，订阅写死只会冲突
+  // （嗅探由脚本开启，见 buildSniffer；disable-keep-alive 会令 keep-alive-idle/interval 失效）
+  for (const key of [
+    'tun', 'experimental', 'find-process-mode',
+    'geodata-mode', 'geox-url', 'geo-auto-update', 'geo-update-interval', 'geodata-loader', 'geosite-matcher',
+    'listeners', 'authentication', 'skip-auth-prefixes',
+    'lan-allowed-ips', 'lan-disallowed-ips', 'ss-config', 'vmess-config',
+    'inbound-tfo', 'inbound-mptcp', 'disable-keep-alive',
+  ]) delete out[key];
 }
 
 function main(config) {
