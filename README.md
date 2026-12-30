@@ -20,7 +20,7 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
 ## 特性
 
 - **单策略组**：只保留「节点选择」手动分组，不生成多余卡片，不引入自动测速。
-- **白名单分流**：内网、苹果、微软、Steam 与国内规则集直连，`gfw` 规则集直接交出口远程解析（跳过冷启动本地 DoH 往返），`cn_ip` 兜底，其余流量走代理；国内域名与 IP 已前置直连，其余国外 QUIC（UDP 443）拦截并回退 TCP，`MATCH` 后兜底拒绝回落直连的 UDP（防 `udp: false` 节点泄漏）。
+- **白名单分流**：内网、苹果、微软、Steam 与国内规则集直连，`cn_ip` 兜底，其余流量走代理；国内域名与 IP 已前置直连，其余国外 QUIC（UDP 443）拦截并回退 TCP，`MATCH` 后兜底拒绝回落直连的 UDP（防 `udp: false` 节点泄漏）。
 - **广告拦截**：使用 `category-ads-all` 规则集，置于国内规则之前。
 - **DNS 加固**：Fake-IP 池（`198.18.0.1/15`、`2001:2::1/48`）+ `respect-rules`；海外域名走 Cloudflare DoH（经节点选择），国内与 DIRECT 域名走阿里/腾讯 DoH，节点域名优先独占使用机场私有 DNS（不混入公共 DoH 竞速），否则由阿里/腾讯 DoH 兜底；单段内网主机名（`*`）与内网私有域名走 `system`；`fake-ip-filter` 仅继承命中节点域名的条目，避免订阅绕过 Fake-IP。保持关闭客户端的“附加系统 DNS”（`appendSystemDns`），开了会把运营商 DNS 混进海外解析。
 - **节点处理**：过滤订阅信息节点（流量、到期、官网等），重名自动编号；节点全被过滤时组内填 `REJECT`，不静默直连；Trojan/VMess/VLESS/AnyTLS 缺指纹时补 `chrome`（已有指纹不覆盖）；支持专线私有 DNS 与 Hosts 继承改写。
@@ -48,13 +48,11 @@ https://raw.githubusercontent.com/87730/Flclash-script/main/script.js
   10. AND UDP 443 + googleapis.cn,REJECT          - 拦截 googleapis.cn 的 QUIC（避免被 cn 规则集豁免）
   11. DOMAIN-SUFFIX,googleapis.cn,节点选择         - googleapis.cn 国内直连不通，排在 cn 前走代理
   12. RULE-SET,cn,DIRECT                          - 国内域名直连
-  13. AND UDP 443 + gfw,REJECT                    - 拦截 gfw 域名 QUIC（与规则 17 保持一致）
-  14. RULE-SET,gfw,节点选择                        - 主流海外域名直交出口解析，跳过冷启动 DoH 往返
-  15. RULE-SET,private_ip,DIRECT                   - 内网 IP 兜底（解析一次，与 cn_ip 共用结果）
-  16. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
-  17. AND UDP 443 + NOT (cn / cn_ip),REJECT         - 拦截国外 QUIC，回退 TCP
-  18. MATCH,节点选择                              - 其余流量走代理
-  19. NETWORK,UDP,REJECT                          - 兜底拒绝回落直连的 UDP（防 udp: false 节点泄漏）
+  13. RULE-SET,private_ip,DIRECT                   - 内网 IP 兜底（解析一次，与 cn_ip 共用结果）
+  14. RULE-SET,cn_ip,DIRECT,no-resolve            - 国内 IP 兜底直连
+  15. AND UDP 443 + NOT (cn / cn_ip),REJECT         - 拦截国外 QUIC，回退 TCP
+  16. MATCH,节点选择                              - 其余流量走代理
+  17. NETWORK,UDP,REJECT                          - 兜底拒绝回落直连的 UDP（防 udp: false 节点泄漏）
 ```
 
 ---

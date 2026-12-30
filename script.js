@@ -65,7 +65,6 @@ const RULE_PROVIDERS = {
   steam_cn: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/steam@cn.mrs`, path: './ruleset/steam@cn.mrs' },
   ads: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/category-ads-all.mrs`, path: './ruleset/category-ads-all.mrs' },
   cn: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/cn.mrs`, path: './ruleset/cn.mrs' },
-  gfw: { ...ruleSetDomain, url: `${RULE_SET_BASE}/geosite/gfw.mrs`, path: './ruleset/gfw.mrs' },
   cn_ip: { ...ruleSetIpcidr, url: `${RULE_SET_BASE}/geoip/cn.mrs`, path: './ruleset/cn_ip.mrs' },
 };
 
@@ -814,9 +813,6 @@ function buildRules() {
     'AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,googleapis.cn)),REJECT',
     `DOMAIN-SUFFIX,googleapis.cn,${GROUP_NAME}`,
     'RULE-SET,cn,DIRECT',
-    // 主流海外域名直交出口解析，跳过下方 private_ip 触发的冷启动 DoH 往返
-    'AND,((NETWORK,UDP),(DST-PORT,443),(RULE-SET,gfw)),REJECT',
-    `RULE-SET,gfw,${GROUP_NAME}`,
     // 放 cn_ip 前解析一次并共用结果，防 Fake-IP 下国内小站跌进 MATCH
     'RULE-SET,private_ip,DIRECT',
     'RULE-SET,cn_ip,DIRECT,no-resolve',
